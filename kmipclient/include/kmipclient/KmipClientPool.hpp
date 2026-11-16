@@ -94,6 +94,8 @@ namespace kmipclient {
       /** TLS peer/hostname verification settings applied to each pooled
        * transport. */
       NetClient::TlsVerificationOptions tls_verification{};
+      /** TLS protocol settings applied to each pooled transport. */
+      NetClient::TlsProtocolOptions tls_protocol{};
     };
 
     // ---- BorrowedClient
