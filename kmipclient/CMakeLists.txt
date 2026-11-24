@@ -127,6 +127,7 @@ if(BUILD_TESTS)
     tests/IOUtilsTest.cpp
     tests/KmipFacadeTlsTest.cpp
     tests/NetClientDeadlineTest.cpp
+    tests/EmptyHostTest.cpp
     tests/LocatePagingTest.cpp
     tests/TlsTestServerTest.cpp
     tests/GetKeyFormatTest.cpp
