@@ -18,6 +18,7 @@ programs=(
 gtest_suites=(
   EncodingTest
   GetKeyFormatTest
+  GetResponseCheckTest
   IOUtilsTest
   KeyGeneratorTest
   KeyReaderTest
