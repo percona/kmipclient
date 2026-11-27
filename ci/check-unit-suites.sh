@@ -26,6 +26,7 @@ gtest_suites=(
   LocatePagingTest
   NetClientOpenSSLTest
   NetClientTest
+  ServerHostTest
   TlsPlaintextTest
   TlsTestServerTest
 )
