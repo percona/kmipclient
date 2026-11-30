@@ -329,8 +329,9 @@ namespace kmipclient::test {
    * Connections are served one at a time on a server thread: each is
    * handshaken with @p cert and passed to @p on_connection (which may be
    * empty: the connection is closed right after the handshake). After the
-   * handler returns, the server sends a TLS close_notify (unless the
-   * connection failed with a fatal TLS error) and closes the connection.
+   * handler returns, the server sends a TLS close_notify (unless a socket
+   * read or write failed, or a fatal TLS error occurred) and closes the
+   * connection.
    * The client reliably reads the close_notify only if the handler read
    * everything the client sent: closing a socket with unread data resets
    * the connection. The server does not ask for a client certificate.
@@ -344,7 +345,8 @@ namespace kmipclient::test {
    *   must return once SSL_read() or SSL_write() fails.
    * - read_timeout bounds each read of a stalled client; 0 means no limit.
    * - With Loopback::IPv6 the server accepts IPv6 connections only; the
-   *   constructor throws if the host has no IPv6 loopback.
+   *   constructor throws if the host has no IPv6 loopback (a test checks
+   *   ipv6_loopback_available() first).
    * - On POSIX, SIGPIPE is ignored in the process while a server exists
    *   (see IgnoreSigpipe), so neither the server nor a client of it ends
    *   the test by writing to a peer that went away. Declare the client
@@ -447,6 +449,9 @@ namespace kmipclient::test {
 
     /** Connections whose handler returned (or threw). */
     [[nodiscard]] int completed() const { return completed_.load(); }
+
+    /** Connections the server closed with SSL_shutdown() (close_notify). */
+    [[nodiscard]] int shutdowns() const { return shutdowns_.load(); }
 
     /**
      * Waits up to @p timeout until @p n handshakes completed: with TLS 1.3
@@ -551,31 +556,61 @@ namespace kmipclient::test {
 
     void serve_connection(socket_t fd) {
       SSL *ssl = SSL_new(ctx_.get());
-      // OpenSSL takes a Windows SOCKET as an int.
-      if (ssl != nullptr && SSL_set_fd(ssl, static_cast<int>(fd)) == 1 &&
-          SSL_accept(ssl) == 1) {
-        ++handshakes_;
-        if (on_connection_) {
-          try {
-            on_connection_(ssl);
-          } catch (const std::exception &e) {
-            record_error(
-                *e.what() != '\0' ? e.what() : "exception with an empty message"
-            );
-          } catch (...) {
-            record_error("unknown exception");
+      bool io_failed = false;  // set by note_io_failure()
+      // OpenSSL takes a Windows SOCKET as an int. SSL_set_fd() makes one
+      // socket BIO, for reads and writes.
+      if (ssl != nullptr && SSL_set_fd(ssl, static_cast<int>(fd)) == 1) {
+        BIO *bio = SSL_get_rbio(ssl);
+        BIO_set_callback_arg(bio, reinterpret_cast<char *>(&io_failed));
+        BIO_set_callback_ex(bio, note_io_failure);
+        if (SSL_accept(ssl) == 1) {
+          ++handshakes_;
+          if (on_connection_) {
+            try {
+              on_connection_(ssl);
+            } catch (const std::exception &e) {
+              record_error(
+                  *e.what() != '\0' ? e.what()
+                                    : "exception with an empty message"
+              );
+            } catch (...) {
+              record_error("unknown exception");
+            }
           }
-        }
-        ++completed_;
-        // Not after a fatal TLS error, which leaves the connection in the
-        // init state; OpenSSL does not allow SSL_shutdown() then.
-        if (!SSL_in_init(ssl)) {
-          SSL_shutdown(ssl);
+          ++completed_;
+          // SSL_shutdown(3): not after a fatal error, SSL_ERROR_SYSCALL (a
+          // failed socket read or write) or SSL_ERROR_SSL (which leaves the
+          // connection in the init state).
+          if (!io_failed && !SSL_in_init(ssl)) {
+            ++shutdowns_;
+            SSL_shutdown(ssl);
+          }
         }
       }
       // Nothing from this connection is left for the next one.
       ERR_clear_error();
       SSL_free(ssl);
+    }
+
+    // BIO callback that sets the bool at the callback argument when a
+    // socket read or write fails for good: an error or end of stream, not
+    // a read timeout or a call that would block.
+    static long note_io_failure(
+        BIO *bio,
+        int oper,
+        const char * /*argp*/,
+        size_t /*len*/,
+        int /*argi*/,
+        long /*argl*/,
+        int ret,
+        size_t * /*processed*/
+    ) {
+      if ((oper == (BIO_CB_READ | BIO_CB_RETURN) ||
+           oper == (BIO_CB_WRITE | BIO_CB_RETURN)) &&
+          ret <= 0 && !BIO_should_retry(bio)) {
+        *reinterpret_cast<bool *>(BIO_get_callback_arg(bio)) = true;
+      }
+      return ret;
     }
 
     void record_socket_error(const char *call) {
@@ -615,6 +650,7 @@ namespace kmipclient::test {
     socket_t active_fd_ = no_socket;  // guarded by fd_mutex_
     std::atomic<int> handshakes_{0};
     std::atomic<int> completed_{0};
+    std::atomic<int> shutdowns_{0};
     mutable std::mutex error_mutex_;
     std::string error_;  // guarded by error_mutex_
     std::thread thread_;
