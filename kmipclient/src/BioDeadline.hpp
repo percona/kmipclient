@@ -21,6 +21,14 @@
 namespace kmipclient::detail {
 
   /**
+   * Throws the KmipIOException of a passed deadline.
+   * @param exchange_deadline as for @ref wait_for_bio_retry.
+   */
+  [[noreturn]] void throw_deadline_passed(
+      const char *op, int timeout_ms, bool exchange_deadline
+  );
+
+  /**
    * Waits with poll() until the BIO can make progress, but not past
    * deadline. Throws KmipIOException when the deadline has already passed,
    * so a caller that retries the BIO call after every return is bounded by
@@ -44,8 +52,10 @@ namespace kmipclient::detail {
    * makes progress or fails, waiting between attempts no longer than
    * io_deadline, or than timeout_ms from now when it is not set. This bounds
    * the call however slowly the peer sends or reads, also while OpenSSL
-   * assembles one TLS record from many socket reads. With timeout_ms <= 0
-   * the socket is blocking and io() runs once.
+   * assembles one TLS record from many socket reads. The deadline is checked
+   * before every attempt, also the first: io() does not run once it has
+   * passed, even when the BIO could make progress at once. With
+   * timeout_ms <= 0 the socket is blocking and io() runs once.
    *
    * Clears the thread's OpenSSL error queue before each attempt, so that
    * the caller can inspect the errors of a failed one.
@@ -65,6 +75,9 @@ namespace kmipclient::detail {
         NetClient::Clock::now() + std::chrono::milliseconds(timeout_ms)
     );
     for (;;) {
+      if (NetClient::Clock::now() >= deadline) {
+        throw_deadline_passed(op, timeout_ms, io_deadline.has_value());
+      }
       ERR_clear_error();
       const int ret = io();
       // A retry that waits for neither reading nor writing is not expected

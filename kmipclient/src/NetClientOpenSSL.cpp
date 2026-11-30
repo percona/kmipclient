@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstddef>
 #include <cstring>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -235,6 +236,17 @@ namespace kmipclient {
     return message;
   }
 
+  void detail::throw_deadline_passed(
+      const char *op, int timeout_ms, bool exchange_deadline
+  ) {
+    throw KmipIOException(
+        kmipcore::KMIP_IO_FAILURE,
+        exchange_deadline
+            ? std::string("KMIP ") + op + " timed out: exchange deadline passed"
+            : timeoutMessage(op, timeout_ms)
+    );
+  }
+
   void detail::wait_for_bio_retry(
       BIO *bio,
       NetClient::Clock::time_point deadline,
@@ -252,12 +264,7 @@ namespace kmipclient {
 
     const auto now = NetClient::Clock::now();
     if (now >= deadline) {
-      throw KmipIOException(
-          kmipcore::KMIP_IO_FAILURE,
-          exchange_deadline ? std::string("KMIP ") + op +
-                                  " timed out: exchange deadline passed"
-                            : timeoutMessage(op, timeout_ms)
-      );
+      throw_deadline_passed(op, timeout_ms, exchange_deadline);
     }
     // Rounded up, so that poll() does not return before the deadline, and
     // at most INT_MAX ms, which poll() takes as an int.
@@ -482,7 +489,14 @@ namespace kmipclient {
     if (!checkConnected()) {
       return -1;
     }
-    const int dlen = static_cast<int>(data.size());
+    // At most one TLS record per call: one BIO_write() of a larger buffer
+    // sends all of it before it returns, however long that takes, while the
+    // caller checks its deadline only between calls. A retry after
+    // SSL_ERROR_WANT_WRITE passes the same buffer and length, as OpenSSL
+    // requires.
+    const int dlen = static_cast<int>(
+        std::min<std::size_t>(data.size(), SSL3_RT_MAX_PLAIN_LENGTH)
+    );
     return detail::io_with_deadline(
         bio_.get(), m_io_deadline, m_timeout_ms, "send", [&] {
           return BIO_write(bio_.get(), data.data(), dlen);
