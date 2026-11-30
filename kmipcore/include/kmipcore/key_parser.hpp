@@ -52,9 +52,11 @@ namespace kmipcore {
      * stated Cryptographic Length, which is "the length in bits of the
      * clear-text cryptographic key material" (KMIP 1.4 §3.5, 2.0 §4.15).
      * DES and 3DES material may also carry one parity bit per byte (1.4
-     * §2.1.3, 2.0 §3.1), so 8/7 of the length is accepted for them too.
-     * parseGetKeyResponse() runs it against the Key Block; callers that add
-     * attributes from elsewhere (Get Attributes) can run it again.
+     * §2.1.3, 2.0 §3.1), so 64 bits are also accepted for a DES length of
+     * 56, and 128 or 192 bits for a 3DES length of 112 or 168.
+     * parseGetKeyResponse() runs it against each length the Key Block and
+     * its Key Value state; callers that add attributes from elsewhere (Get
+     * Attributes) can run it again.
      */
     static void checkSymmetricKeyMaterial(
         std::span<const unsigned char> material,
