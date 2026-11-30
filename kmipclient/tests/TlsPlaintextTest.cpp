@@ -102,7 +102,9 @@ namespace {
         const std::lock_guard<std::mutex> lock(g_mutex);
         old_size = g_live.at(p).size;
       }
-      std::memcpy(fresh, p, std::min(old_size, n));
+      // Not std::min(): on Windows, windows.h comes in through the headers
+      // above and defines a min() macro.
+      std::memcpy(fresh, p, old_size < n ? old_size : n);
       hook_free(p, file, line);
     }
     return fresh;
