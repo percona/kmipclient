@@ -66,7 +66,10 @@ Unreleased
     the base version and forward the deadline, and is_connected() to return
     the wrapped client's state.
     NetClientOpenSSL::send() and recv() clear the thread's OpenSSL error
-    queue.
+    queue, and throw without transferring anything once the deadline has
+    passed. NetClientOpenSSL::send() writes at most one TLS record (16 KiB)
+    per call and returns the number of bytes written; IOUtils already sends
+    the rest in further calls.
     NetClient has a new data member and new virtual functions, so code built
     against an earlier version must be rebuilt.
 

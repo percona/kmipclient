@@ -146,10 +146,10 @@ namespace {
     return true;
   }
 
-  // Blocks until the client closes the connection.
+  // Blocks until the client closes the connection, reading what it sends.
   void wait_for_client(SSL *ssl) {
-    uint8_t byte = 0;
-    while (SSL_read(ssl, &byte, 1) > 0) {}
+    std::array<uint8_t, 16384> buf{};
+    while (SSL_read(ssl, buf.data(), static_cast<int>(buf.size())) > 0) {}
   }
 
   // Writes data as one TLS record after delay; false when the test is over
@@ -315,6 +315,64 @@ TEST(NetClientDeadlineTest, TimeoutBoundsTheSend) {
   EXPECT_LT(outcome.elapsed, 2s);
 }
 
+// One send() writes at most one TLS record, also when the peer reads all
+// of a larger buffer at once, so the caller's deadline check between calls
+// bounds the send.
+TEST(NetClientDeadlineTest, SendWritesOneRecordPerCall) {
+  Peer peer([](SSL *ssl, const Gate &) { wait_for_client(ssl); }, 2000);
+  ASSERT_TRUE(peer.client.connect());
+  const std::vector<uint8_t> request(1 << 20, 0x42);
+  const int sent = peer.client.send(request);
+  EXPECT_GT(sent, 0);
+  EXPECT_LE(sent, 16384);
+}
+
+// A deadline that has already passed stops send() and recv() before they
+// transfer anything, also when the socket is writable or a byte is
+// buffered.
+TEST(NetClientDeadlineTest, PassedDeadlineStopsReadyIo) {
+  const struct {
+    const char *name;
+    std::function<int(NetClientOpenSSL &)> io;
+  } cases[] = {
+      {"send",
+       [](NetClientOpenSSL &client) {
+         const std::array<uint8_t, 1> byte{1};
+         return client.send(byte);
+       }},
+      {"receive", [](NetClientOpenSSL &client) {
+         std::array<uint8_t, 1> byte{};
+         return client.recv(byte);
+       }},
+  };
+  for (const auto &c : cases) {
+    SCOPED_TRACE(c.name);
+    // Two bytes in one record: reading the first buffers the second.
+    Peer peer(
+        [](SSL *ssl, const Gate &gate) {
+          const std::array<uint8_t, 2> bytes{1, 2};
+          if (write_after(ssl, gate, 0ms, bytes)) {
+            wait_for_client(ssl);
+          }
+        },
+        2000
+    );
+    ASSERT_TRUE(peer.client.connect());
+    std::array<uint8_t, 1> first{};
+    ASSERT_EQ(peer.client.recv(first), 1);
+    peer.client.set_io_deadline(Clock::now() - 1s);
+    try {
+      const int ret = c.io(peer.client);
+      ADD_FAILURE() << "transferred " << ret << " byte(s)";
+    } catch (const KmipIOException &e) {
+      EXPECT_TRUE(contains(
+          e.what(),
+          std::string("KMIP ") + c.name + " timed out: exchange deadline passed"
+      ));
+    }
+  }
+}
+
 // Without an exchange deadline, a single call waits timeout_ms.
 TEST(NetClientDeadlineTest, WithoutDeadlineEachCallHasTimeoutMs) {
   Peer peer([](SSL *ssl, const Gate &) { wait_for_client(ssl); }, 300);
@@ -373,25 +431,30 @@ TEST(NetClientDeadlineTest, NoTimeoutWhenTimeoutIsNotPositive) {
   }
 }
 
-// TLS control records the client must process but that carry no data: one
-// SSL_read() must not keep processing them past the deadline.
+// TLS 1.3 control records the client must process but that carry no data:
+// one SSL_read() must not keep processing them past the deadline.
 TEST(NetClientDeadlineTest, FloodOfControlRecordsIsBounded) {
   const struct {
     const char *name;
     int (*queue)(SSL *);
   } floods[] = {
+  // SSL_new_session_ticket() is new in OpenSSL 3.0.
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
       {"NewSessionTicket",
        [](SSL *ssl) { return SSL_new_session_ticket(ssl); }},
+#endif
       {"KeyUpdate", [](SSL *ssl) {
          return SSL_key_update(ssl, SSL_KEY_UPDATE_NOT_REQUESTED);
        }},
   };
   for (const auto &flood : floods) {
     SCOPED_TRACE(flood.name);
+    std::atomic<int> version{0};
     // Sends the records as fast as it can for 3 s, or until the client
     // goes away.
     Peer peer(
-        [&flood](SSL *ssl, const Gate &) {
+        [&flood, &version](SSL *ssl, const Gate &) {
+          version = SSL_version(ssl);
           if (!read_request(ssl)) {
             return;
           }
@@ -402,6 +465,10 @@ TEST(NetClientDeadlineTest, FloodOfControlRecordsIsBounded) {
         300
     );
     const Outcome outcome = timed_exchange(peer.client, kmip_message());
+    if (version != TLS1_3_VERSION) {
+      GTEST_SKIP() << "TLS 1.3 was not negotiated (the OpenSSL "
+                      "configuration may limit the version)";
+    }
     EXPECT_TRUE(contains(outcome.error, kReceiveDeadline));
     EXPECT_LT(outcome.elapsed, 1500ms);
   }
@@ -470,13 +537,18 @@ TEST(NetClientDeadlineTest, RetryForNeitherReadNorWriteIsReturned) {
 
 // A signal every 20 ms interrupts each wait; the deadline must still hold.
 TEST(NetClientDeadlineTest, SignalsDoNotPostponeTheDeadline) {
+  // The disposition, and the signaller below, are undone on every way out
+  // of the test, also when the exchange throws.
+  struct RestoreAction {
+    struct sigaction previous{};
+    ~RestoreAction() { sigaction(SIGUSR1, &previous, nullptr); }
+  } restore;
   struct sigaction action{};
-  struct sigaction previous{};
   action.sa_handler = [](int) {
   };
   sigemptyset(&action.sa_mask);
   action.sa_flags = 0;  // no SA_RESTART
-  ASSERT_EQ(sigaction(SIGUSR1, &action, &previous), 0);
+  ASSERT_EQ(sigaction(SIGUSR1, &action, &restore.previous), 0);
 
   Peer peer(
       [](SSL *ssl, const Gate &) {
@@ -486,19 +558,26 @@ TEST(NetClientDeadlineTest, SignalsDoNotPostponeTheDeadline) {
       },
       300
   );
+  struct Signaller {
+    std::atomic<bool> done{false};
+    std::thread thread;
+    ~Signaller() {
+      done = true;
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  } signaller;
   const pthread_t client_thread = pthread_self();
-  std::atomic<bool> done{false};
-  std::thread signaller([&] {
+  signaller.thread = std::thread([&signaller, client_thread] {
     const auto until = Clock::now() + 3s;
-    while (!done && Clock::now() < until) {
+    while (!signaller.done && Clock::now() < until) {
       pthread_kill(client_thread, SIGUSR1);
       std::this_thread::sleep_for(20ms);
     }
   });
   const Outcome outcome = timed_exchange(peer.client, kmip_message());
-  done = true;
-  signaller.join();
-  sigaction(SIGUSR1, &previous, nullptr);
+  signaller.done = true;
 
   EXPECT_TRUE(contains(outcome.error, kReceiveDeadline));
   EXPECT_LT(outcome.elapsed, 1500ms);
