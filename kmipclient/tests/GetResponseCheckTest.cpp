@@ -43,9 +43,9 @@ namespace {
     std::optional<int32_t> length = 256;  // in the Key Block
     std::optional<int32_t> attributes_algorithm;
     std::optional<int32_t> attributes_length;
-    // Algorithm and length go into the Key Value's KMIP 2.0 Attributes
-    // structure instead of the Key Block.
-    bool lengths_in_key_value = false;
+    // In the Key Value's KMIP 2.0 Attributes structure.
+    std::optional<int32_t> value_algorithm;
+    std::optional<int32_t> value_length;
     std::vector<uint8_t> material = std::vector<uint8_t>(32, 0x5A);
     std::string get_id = kRequestedId;
     // Gets after the first.
@@ -53,6 +53,8 @@ namespace {
     std::optional<int32_t> later_object_type;
     std::optional<int32_t> later_key_format;
     std::optional<std::string> attributes_id = std::string(kRequestedId);
+    // A Unique Identifier attribute in the Get Attributes response.
+    std::optional<std::string> id_attribute;
   };
 
   Behavior secret_data() {
@@ -154,21 +156,25 @@ namespace {
       add(block,
           E::createEnumeration(tag::KMIP_TAG_KEY_FORMAT_TYPE, key_format));
       add(block, value);
-      const auto lengths = b_.lengths_in_key_value
-                             ? E::createStructure(tag::KMIP_TAG_ATTRIBUTES)
-                             : block;
-      if (b_.lengths_in_key_value) {
-        add(value, lengths);
-      }
-      if (b_.algorithm) {
-        add(lengths,
-            E::createEnumeration(
-                tag::KMIP_TAG_CRYPTOGRAPHIC_ALGORITHM, *b_.algorithm
-            ));
-      }
-      if (b_.length) {
-        add(lengths,
-            E::createInteger(tag::KMIP_TAG_CRYPTOGRAPHIC_LENGTH, *b_.length));
+      const auto add_lengths = [](const ElementPtr &to,
+                                  std::optional<int32_t> algorithm,
+                                  std::optional<int32_t> length) {
+        if (algorithm) {
+          add(to,
+              E::createEnumeration(
+                  tag::KMIP_TAG_CRYPTOGRAPHIC_ALGORITHM, *algorithm
+              ));
+        }
+        if (length) {
+          add(to,
+              E::createInteger(tag::KMIP_TAG_CRYPTOGRAPHIC_LENGTH, *length));
+        }
+      };
+      add_lengths(block, b_.algorithm, b_.length);
+      if (b_.value_algorithm || b_.value_length) {
+        auto attributes = E::createStructure(tag::KMIP_TAG_ATTRIBUTES);
+        add_lengths(attributes, b_.value_algorithm, b_.value_length);
+        add(value, attributes);
       }
 
       ElementPtr object;
@@ -223,6 +229,15 @@ namespace {
                 "Cryptographic Length",
                 E::createInteger(
                     tag::KMIP_TAG_ATTRIBUTE_VALUE, *b_.attributes_length
+                )
+            ));
+      }
+      if (b_.id_attribute) {
+        add(payload,
+            attribute(
+                "Unique Identifier",
+                E::createTextString(
+                    tag::KMIP_TAG_ATTRIBUTE_VALUE, *b_.id_attribute
                 )
             ));
       }
@@ -281,33 +296,51 @@ namespace {
 }  // namespace
 
 TEST(GetResponseCheckTest, ResponseForAnotherObjectIsRejected) {
+  // Which identifier names another object.
+  enum class Wrong { get, get_attributes, id_attribute };
   struct Case {
     Op op;
-    bool wrong_get;  // else the Get Attributes response is the wrong one
+    Wrong wrong;
   };
   const std::vector<Case> cases{
-      {Op::get_key, true},
-      {Op::get_key, false},
-      {Op::get_key_all_attributes, true},
-      {Op::get_key_all_attributes, false},
-      {Op::get_secret, true},
-      {Op::get_secret, false},
-      {Op::get_attributes, false},
+      {Op::get_key, Wrong::get},
+      {Op::get_key, Wrong::get_attributes},
+      {Op::get_key, Wrong::id_attribute},
+      {Op::get_key_all_attributes, Wrong::get},
+      {Op::get_key_all_attributes, Wrong::get_attributes},
+      {Op::get_key_all_attributes, Wrong::id_attribute},
+      {Op::get_secret, Wrong::get},
+      {Op::get_secret, Wrong::get_attributes},
+      {Op::get_secret, Wrong::id_attribute},
+      {Op::get_attributes, Wrong::get_attributes},
+      {Op::get_attributes, Wrong::id_attribute},
   };
   // Over KMIP 2.0 too: a mismatch must not trigger the Get Attributes retry.
   for (const auto version :
        {kmipcore::KMIP_VERSION_1_4, kmipcore::KMIP_VERSION_2_0}) {
     for (std::size_t i = 0; i < cases.size(); ++i) {
       Behavior b = cases[i].op == Op::get_secret ? secret_data() : Behavior{};
-      if (cases[i].wrong_get) {
-        b.get_id = "key-B";
-      } else {
-        b.attributes_id = "key-B";
+      switch (cases[i].wrong) {
+        case Wrong::get:
+          b.get_id = "key-B";
+          break;
+        case Wrong::get_attributes:
+          b.attributes_id = "key-B";
+          break;
+        case Wrong::id_attribute:
+          b.id_attribute = "key-B";
+          break;
       }
       const auto out = run(cases[i].op, b, version);
       EXPECT_EQ(out.code, kmipcore::KMIP_OBJECT_MISMATCH)
           << "case " << i << ": " << out.error;
       EXPECT_EQ(out.exchanges, 1) << "case " << i;
+
+      // Control: the attribute naming the requested object is accepted.
+      if (cases[i].wrong == Wrong::id_attribute) {
+        b.id_attribute = kRequestedId;
+        EXPECT_EQ(run(cases[i].op, b, version).error, "") << "case " << i;
+      }
     }
   }
 }
@@ -328,20 +361,26 @@ TEST(GetResponseCheckTest, PreferredFormatRefetchIsChecked) {
 
 TEST(GetResponseCheckTest, PreferredFormatRefetchOfAnotherTypeIsSkipped) {
   // A PKCS#1 public key makes op_get_key ask again for X.509, then PKCS#8.
-  // Both answers are a private key under the same identifier, in the
-  // requested format; op_get_key keeps the public key it got first.
+  // Both answers are another type of object under the same identifier, in
+  // the requested format; op_get_key keeps the public key it got first.
+  // An Opaque Object is a type the library does not decode.
   Behavior b;
   b.object_type = kmipcore::KMIP_OBJTYPE_PUBLIC_KEY;
   b.key_format = kmipcore::KMIP_KEYFORMAT_PKCS1;
   b.algorithm = kmipcore::KMIP_CRYPTOALG_RSA;
   b.length = 2048;
-  b.later_object_type = kmipcore::KMIP_OBJTYPE_PRIVATE_KEY;
   b.later_key_format = kmipcore::KMIP_KEYFORMAT_X509;
-  const auto out = run(Op::get_key, b);
-  EXPECT_EQ(out.error, "");
-  EXPECT_EQ(out.key_type, KeyType::PUBLIC_KEY);
-  EXPECT_EQ(out.key_format, kmipcore::KMIP_KEYFORMAT_PKCS1);
-  EXPECT_EQ(out.exchanges, 3);
+  for (const int32_t later_type :
+       {kmipcore::KMIP_OBJTYPE_PRIVATE_KEY,
+        kmipcore::KMIP_OBJTYPE_OPAQUE_OBJECT}) {
+    SCOPED_TRACE(later_type);
+    b.later_object_type = later_type;
+    const auto out = run(Op::get_key, b);
+    EXPECT_EQ(out.error, "");
+    EXPECT_EQ(out.key_type, KeyType::PUBLIC_KEY);
+    EXPECT_EQ(out.key_format, kmipcore::KMIP_KEYFORMAT_PKCS1);
+    EXPECT_EQ(out.exchanges, 3);
+  }
 
   // Control: the same answers for a public key are taken.
   b.later_object_type.reset();
@@ -415,6 +454,12 @@ TEST(GetResponseCheckTest, SymmetricKeyMaterialMatchesItsLength) {
       {TDES, 170, none, 24, "Cryptographic Length is 170"},
       {TDES, 192, none, 21, "Cryptographic Length is 192"},
       {DES, 64, none, 7, "Cryptographic Length is 64"},
+      // Parity sizes: one 8-byte component for DES, two or three for 3DES.
+      {TDES, 112, none, 16, ""},
+      {DES, 112, none, 16, "Cryptographic Length is 112"},
+      {DES, 168, none, 24, "Cryptographic Length is 168"},
+      {TDES, 56, none, 8, "Cryptographic Length is 56"},
+      {TDES, 14, none, 2, "Cryptographic Length is 14"},
       {TDES, 192, 168, 24, ""},
       {TDES, INT32_MAX, none, 24, "Cryptographic Length is"},
       {TDES, -8, none, 24, "Cryptographic Length is"},
@@ -448,19 +493,45 @@ TEST(GetResponseCheckTest, SymmetricKeyMaterialMatchesItsLength) {
 
 // KMIP 2.0 puts attributes encapsulated with the key material in an
 // Attributes structure in the Key Value (2.0 §3.2); the Key Block may then
-// leave algorithm and length out.
+// leave algorithm and length out. When both state them, both are checked.
 TEST(GetResponseCheckTest, KeyValueAttributesAreRead) {
-  for (const auto [length, expected] :
-       {std::pair{256, ""}, std::pair{128, "Cryptographic Length is 128"}}) {
-    SCOPED_TRACE(length);
-    Behavior b;  // 32 bytes of AES; Get Attributes states no length
-    b.length = length;
-    b.lengths_in_key_value = true;
+  constexpr int32_t AES = kmipcore::KMIP_CRYPTOALG_AES;
+  constexpr int32_t DES = kmipcore::KMIP_CRYPTOALG_DES;
+  constexpr int32_t TDES = kmipcore::KMIP_CRYPTOALG_TRIPLE_DES;
+  constexpr std::nullopt_t none = std::nullopt;
+  struct Case {
+    std::optional<int32_t> block_algorithm;
+    std::optional<int32_t> block_length;
+    std::optional<int32_t> value_algorithm;
+    std::optional<int32_t> value_length;
+    std::size_t bytes;
+    std::string expected;  // part of the error; "" when accepted
+  };
+  const std::vector<Case> cases{
+      {none, none, AES, 256, 32, ""},
+      {none, none, AES, 128, 32, "Cryptographic Length is 128"},
+      {AES, 256, AES, 256, 32, ""},
+      {AES, 256, AES, 128, 32, "Cryptographic Length is 128"},
+      {AES, 128, AES, 256, 32, "Cryptographic Length is 128"},
+      {AES, 256, DES, none, 32, "Cryptographic Algorithm is"},
+      // With and without the parity bits: both describe 24 bytes.
+      {TDES, 192, TDES, 168, 24, ""},
+      {TDES, 192, none, 168, 24, ""},
+  };
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    const Case &c = cases[i];
+    Behavior b;  // Get Attributes states no algorithm or length
+    b.algorithm = c.block_algorithm;
+    b.length = c.block_length;
+    b.value_algorithm = c.value_algorithm;
+    b.value_length = c.value_length;
+    b.material.assign(c.bytes, 0x33);
     const auto out = run(Op::get_key, b, kmipcore::KMIP_VERSION_2_0);
-    if (*expected == '\0') {
-      EXPECT_EQ(out.error, "");
+    if (c.expected.empty()) {
+      EXPECT_EQ(out.error, "") << "case " << i;
     } else {
-      EXPECT_NE(out.error.find(expected), std::string::npos) << out.error;
+      EXPECT_NE(out.error.find(c.expected), std::string::npos)
+          << "case " << i << ": " << out.error;
     }
   }
 }

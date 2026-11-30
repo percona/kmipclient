@@ -70,7 +70,16 @@ Unreleased
     skips a re-fetch in a preferred Key Format Type that returns another
     type of object, keeping the key it got first.
     KeyParser now also reads the KMIP 2.0 Attributes structure in a Key
-    Value (2.0 §3.2), so a length stated only there is found.
+    Value (2.0 §3.2), so a length stated only there is found. When the Key
+    Block and its Key Value both state an algorithm or a length, the
+    algorithms must agree and the material must match each length. The
+    parity sizes are accepted only as one 8-byte DES component, or two or
+    three 3DES components. A Unique Identifier attribute in a Get
+    Attributes response must also be the requested id. A Get response for
+    an object type kmipcore does not decode (Certificate, Opaque Object,
+    ...) is no longer rejected by GetResponseBatchItem::fromBatchItem();
+    getObjectElement() then returns null, and op_get_key and op_get_secret
+    reject the object by its type.
 
 Oct, 2026 Version 0.4.0
 
