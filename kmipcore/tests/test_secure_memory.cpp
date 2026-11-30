@@ -21,10 +21,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -459,8 +462,90 @@ void testSecureStringAssignAndAllocatorMoveWipe() {
     a.swap(a);
     EXPECT(a == "other value");
   }
+  {
+    // The base_type& that append() returns, on either side: the swap must
+    // still wipe the longer value's tail left in the shorter one's buffer.
+    const auto swaps = {
+        +[](secure_string &s, secure_string &o) { s.swap(o.append("")); },
+        +[](secure_string &s, secure_string &o) { swap(s, o.append("")); },
+        +[](secure_string &s, secure_string &o) { swap(o.append(""), s); },
+    };
+    for (const auto do_swap : swaps) {
+      alignas(secure_string) StringStorage storage{};
+      auto *s = new (storage.data()) secure_string(kShortSecret);
+      secure_string other("x");
+      do_swap(*s, other);
+      EXPECT(*s == "x" && other == kShortSecret);
+      EXPECT(!storage_holds(storage, kShortSecret));
+      s->~secure_string();
+    }
+  }
 
   std::cout << "testSecureStringAssignAndAllocatorMoveWipe passed" << std::endl;
+}
+
+namespace {
+  // Gives its text, then fails the next read.
+  class FailingStreamBuf : public std::streambuf {
+  public:
+    explicit FailingStreamBuf(std::string_view text) : text_(text) {}
+
+  protected:
+    int_type underflow() override {
+      if (pos_ == text_.size()) {
+        throw std::runtime_error("read failed");
+      }
+      return traits_type::to_int_type(text_[pos_]);
+    }
+    int_type uflow() override {
+      const int_type c = underflow();
+      ++pos_;
+      return c;
+    }
+
+  private:
+    std::string_view text_;
+    std::size_t pos_ = 0;
+  };
+}  // namespace
+
+void testSecureStringFailedIteratorConstructionIsWiped() {
+  alignas(secure_string) StringStorage storage{};
+  FailingStreamBuf in(kShortSecret);
+  bool threw = false;
+  try {
+    new (storage.data()) secure_string(
+        std::istreambuf_iterator<char>(&in), std::istreambuf_iterator<char>()
+    );
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  EXPECT(threw);
+  EXPECT(!storage_holds(storage, kShortSecret));
+
+  const std::string_view text("abc");
+  EXPECT(secure_string(text.begin(), text.end()) == "abc");
+  const std::array<unsigned char, 3> bytes{'x', 'y', 'z'};
+  EXPECT(secure_string(bytes.begin(), bytes.end()) == "xyz");
+
+  std::cout << "testSecureStringFailedIteratorConstructionIsWiped passed"
+            << std::endl;
+}
+
+void testSetPasswordFromTheCurrentPassword() {
+  // A view into the current password, as getPassword() gives it.
+  for (const std::string_view password :
+       {std::string_view("hunter2!Qz7#"),
+        std::string_view("a password too long for the inline buffer")}) {
+    RequestHeader header;
+    header.setPassword(password);
+    header.setPassword(std::string_view(*header.getPassword()).substr(2));
+    EXPECT(header.getPassword() == password.substr(2));
+    header.setPassword(std::nullopt);
+    EXPECT(!header.getPassword());
+  }
+
+  std::cout << "testSetPasswordFromTheCurrentPassword passed" << std::endl;
 }
 
 void testSecureStringWipeEmptiesAndZeroes() {
@@ -654,7 +739,9 @@ void testGetKeyLeavesNoPlainCopy() {
     const Key key = KeyParser::parseGetKeyResponse(item);
     EXPECT(std::ranges::equal(key.value(), secret));
     // The Debug log path formats the whole response.
-    EXPECT(!format_ttlv(bytes).empty());
+    const auto formatted = format_ttlv(bytes);
+    EXPECT(formatted.find("KeyValue") != std::string::npos);
+    EXPECT(formatted.find("<redacted sensitive") != std::string::npos);
   });
 
   std::cout << "testGetKeyLeavesNoPlainCopy passed" << std::endl;
@@ -682,7 +769,9 @@ void testGetSecretLeavesNoPlainCopy() {
     EXPECT(std::ranges::equal(parsed->as_text(), secret, [](char a, auto b) {
       return static_cast<unsigned char>(a) == b;
     }));
-    EXPECT(!format_ttlv(bytes).empty());
+    const auto formatted = format_ttlv(bytes);
+    EXPECT(formatted.find("SecretData") != std::string::npos);
+    EXPECT(formatted.find("<redacted sensitive") != std::string::npos);
   });
 
   std::cout << "testGetSecretLeavesNoPlainCopy passed" << std::endl;
@@ -776,32 +865,43 @@ void testPasswordLeavesNoPlainCopy() {
 
 void testBigIntegerLeavesNoPlainCopy() {
   expect_no_unwiped_frees([](std::span<const unsigned char> secret) {
+    // A Big Integer value is a multiple of eight bytes, sign-extended
+    // (KMIP 1.4 §9.1.1.4, 2.0 §9.1.1.4); both markers are positive.
+    secure_bytes value((8 - secret.size() % 8) % 8, 0x00);
+    value.insert(value.end(), secret.begin(), secret.end());
+
     // A round trip, both accessors and the formatter (which redacts Key
     // Material and reads only its length).
     const auto element =
-        Element::createBigInteger(tag::KMIP_TAG_KEY_MATERIAL, secret);
-    EXPECT(std::ranges::equal(element->bytesView(), secret));
+        Element::createBigInteger(tag::KMIP_TAG_KEY_MATERIAL, value);
+    EXPECT(std::ranges::equal(element->bytesView(), value));
     EXPECT(!format_element(element).empty());
 
     SerializationBuffer buf;
     element->serialize(buf);
     const auto bytes = buf.release();
     EXPECT(contains(bytes, secret));
+    // Item Length: bytes 4-7, big-endian.
+    const std::size_t length = (std::size_t{bytes[4]} << 24) |
+                               (std::size_t{bytes[5]} << 16) |
+                               (std::size_t{bytes[6]} << 8) | bytes[7];
+    EXPECT(length == value.size() && length % 8 == 0);
     std::size_t offset = 0;
     const auto parsed = Element::deserialize(bytes, offset);
     EXPECT(parsed->type == static_cast<Type>(KMIP_TYPE_BIG_INTEGER));
-    EXPECT(std::ranges::equal(parsed->bytesView(), secret));
+    EXPECT(std::ranges::equal(parsed->bytesView(), value));
     EXPECT(!format_element(parsed).empty());
   });
 
   // The braced-list overload, and the formatter's unredacted branch.
+  const std::vector<uint8_t> eight{0, 0, 0, 0, 0, 0, 0x01, 0x02};
   const auto listed = Element::createBigInteger(
-      tag::KMIP_TAG_CRYPTOGRAPHIC_LENGTH, {0x01, 0x02}
+      tag::KMIP_TAG_CRYPTOGRAPHIC_LENGTH, {0, 0, 0, 0, 0, 0, 0x01, 0x02}
   );
-  EXPECT(listed->bytesView().size() == 2 && listed->bytesView()[1] == 0x02);
+  EXPECT(std::ranges::equal(listed->bytesView(), eight));
   // toBytes() is the documented plain copy, so it is checked outside a scan.
-  EXPECT(listed->toBytes() == std::vector<uint8_t>({0x01, 0x02}));
-  EXPECT(format_element(listed).find("len=2") != std::string::npos);
+  EXPECT(listed->toBytes() == eight);
+  EXPECT(format_element(listed).find("len=8") != std::string::npos);
 
   std::cout << "testBigIntegerLeavesNoPlainCopy passed" << std::endl;
 }
@@ -850,6 +950,8 @@ int main() {
     testSecureStringAssignAndAllocatorMoveWipe();
     testSecureStringWipeEmptiesAndZeroes();
     testSecureStringTakingABaseRvalueWipesIt();
+    testSecureStringFailedIteratorConstructionIsWiped();
+    testSetPasswordFromTheCurrentPassword();
     testGetKeyLeavesNoPlainCopy();
     testGetSecretLeavesNoPlainCopy();
     testRegisterKeyLeavesNoPlainCopy();
