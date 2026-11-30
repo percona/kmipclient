@@ -82,9 +82,12 @@ namespace kmipclient {
      *
      * With a positive timeout_ms, waits no longer than io_deadline(), or
      * timeout_ms when no deadline is set, and clears the calling thread's
-     * OpenSSL error queue (ERR_clear_error()) before each attempt.
+     * OpenSSL error queue (ERR_clear_error()) before each attempt. Sends at
+     * most one TLS record (16 KiB) per call, so that the caller can check
+     * its deadline between records.
      * @param data Source buffer.
-     * @return Number of bytes sent, or -1 on failure.
+     * @return Number of bytes sent, which can be fewer than data.size(), or
+     *         -1 on failure.
      * @throws KmipIOException when the wait times out.
      */
     int send(std::span<const std::uint8_t> data) override;
