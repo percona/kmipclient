@@ -117,12 +117,16 @@ Unreleased
     - a host with a port, such as "kms.example:5696". OpenSSL took the
       name from it, the port parameter overrode its port, and the host name
       check failed on it, so it worked only without that check;
+    - a name with a character other than letters, digits, '-', '.' and
+      '_', such as "kms example" or "kms.example/keys";
     - through NetClientOpenSSL and KmipClientPool::Config, which take a
       std::string, a host with a NUL byte (Kmip takes a const char *).
     A bare IPv6 address such as "::1" now connects to that address; OpenSSL
     could not parse it and connected to the local host. "[::1]" now passes
     the host name check against an IP:::1 certificate; the brackets used to
-    be part of the name that was checked.
+    be part of the name that was checked. An IPv6 address may have a zone
+    ID, such as "[fe80::1%eth0]"; the certificate is checked against the
+    address without it.
 
 Oct, 2026 Version 0.4.0
 

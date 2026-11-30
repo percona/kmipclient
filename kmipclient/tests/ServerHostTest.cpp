@@ -6,8 +6,9 @@
  */
 
 // The KMIP server host is a host name or an IP address, without a port; an
-// IPv6 address may be in brackets. Anything else is refused before
-// connecting, whatever the TLS options and through every entry point.
+// IPv6 address may be in brackets and may have a zone ID. Anything else is
+// refused before connecting, whatever the TLS options and through every
+// entry point.
 
 #include "TlsTestServer.hpp"
 #include "kmipclient/Kmip.hpp"
@@ -20,8 +21,13 @@
 #include <gtest/gtest.h>
 #include <string>
 
+#ifndef _WIN32
+  #include <net/if.h>
+#endif
+
 using kmipclient::KmipIOException;
 using kmipclient::NetClientOpenSSL;
+using kmipclient::test::ipv6_loopback_available;
 using kmipclient::test::Loopback;
 using kmipclient::test::TempDir;
 using kmipclient::test::TestCert;
@@ -44,6 +50,19 @@ namespace {
       EXPECT_NE(std::string(e.what()).find(error), std::string::npos)
           << what << ": " << e.what();
     }
+  }
+
+  // "[::1%<index>]" with the index of the loopback interface, or "" where
+  // the test does not know its name.
+  std::string scoped_ipv6_loopback() {
+#if defined(__linux__)
+    const unsigned index = if_nametoindex("lo");
+#elif defined(__APPLE__)
+    const unsigned index = if_nametoindex("lo0");
+#else
+    const unsigned index = 0;
+#endif
+    return index == 0 ? "" : "[::1%" + std::to_string(index) + "]";
   }
 
 }  // namespace
@@ -76,6 +95,11 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
       {"[::1]:5696", invalid("[::1]:5696")},
       {"[127.0.0.1]", invalid("[127.0.0.1]")},
       {"[kms.example]", invalid("[kms.example]")},
+      {"kms example", invalid("kms example")},
+      {"kms.example/keys", invalid("kms.example/keys")},
+      {"kms.example%1", invalid("kms.example%1")},
+      {"[::1%]", invalid("[::1%]")},
+      {"[::1%a b]", invalid("[::1%a b]")},
   };
   const NetClientOpenSSL::TlsVerificationOptions options[] = {
       {true, true}, {false, false}
@@ -115,30 +139,48 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
   expect_refused("KmipClientPool", empty, [&] { (void) pool.borrow(); });
 }
 
-// Control: IP addresses connect with full verification, the IPv6 loopback
-// in both spellings.
-TEST(ServerHostTest, IpAddressHostsConnect) {
+// IP addresses connect with full verification, the IPv6 loopback in every
+// spelling, and only to a certificate for that address.
+TEST(ServerHostTest, IpAddressHostsAreVerified) {
+  const std::string scoped = scoped_ipv6_loopback();
   const struct {
-    const char *host;
+    std::string host;
     Loopback loopback;
     const char *san;
+    bool matches;
   } hosts[] = {
-      {"127.0.0.1", Loopback::IPv4, "IP:127.0.0.1"},
-      {"::1", Loopback::IPv6, "IP:::1"},
-      {"[::1]", Loopback::IPv6, "IP:::1"},
+      {"127.0.0.1", Loopback::IPv4, "IP:127.0.0.1", true},
+      {"::1", Loopback::IPv6, "IP:::1", true},
+      {"[::1]", Loopback::IPv6, "IP:::1", true},
+      {scoped, Loopback::IPv6, "IP:::1", true},
+      {"::1", Loopback::IPv6, "IP:2001:db8::1", false},
+      {"[::1]", Loopback::IPv6, "IP:2001:db8::1", false},
   };
+  const bool ipv6 = ipv6_loopback_available();
   for (const auto &h : hosts) {
-    SCOPED_TRACE(h.host);
+    if (h.host.empty() || (h.loopback == Loopback::IPv6 && !ipv6)) {
+      continue;
+    }
+    SCOPED_TRACE(h.host + " to " + h.san);
     TempDir dir;
     TestCert cert(dir, "server", h.san);
     TlsTestServer server(cert, {}, std::chrono::seconds(5), h.loopback);
     NetClientOpenSSL client(
         h.host, server.port(), cert.cert(), cert.key(), cert.cert(), 2000
     );
+    if (!h.matches) {
+      expect_refused(h.host, "certificate verify failed", [&] {
+        client.connect();
+      });
+      continue;
+    }
     EXPECT_TRUE(client.connect());
     // With TLS 1.3 the client is done first: wait for the server's side
     // before closing.
     EXPECT_TRUE(server.wait_for_handshakes(1));
     client.close();
+  }
+  if (!ipv6) {
+    GTEST_SKIP() << "the host has no IPv6 loopback";
   }
 }
