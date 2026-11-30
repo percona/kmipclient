@@ -87,6 +87,22 @@ namespace kmipclient {
       return item;
     }
 
+    // The attributes in a Get Attributes response. A Unique Identifier
+    // among them (asked for, or all attributes were: 1.4 §4.12, 2.0
+    // §6.1.20) must name the requested object too.
+    kmipcore::Attributes attributes_of_object(
+        const std::string &requested,
+        const kmipcore::GetAttributesResponseBatchItem &response
+    ) {
+      auto attributes =
+          kmipcore::AttributesParser::parse(response.getAttributes());
+      if (const auto returned =
+              attributes.get_as_string(KMIP_ATTR_NAME_UNIQUE_IDENTIFIER)) {
+        expect_requested_object(requested, *returned, "Get Attributes");
+      }
+      return attributes;
+    }
+
     // Adds the Get Attributes answer to the key's attributes. For a
     // symmetric key it first checks that both name the same algorithm,
     // then checks the key material against the result: KeyParser has
@@ -447,7 +463,7 @@ namespace kmipclient {
               rf, attributes_item_id, id
           );
       kmipcore::Attributes server_attrs =
-          kmipcore::AttributesParser::parse(attrs_response.getAttributes());
+          attributes_of_object(id, attrs_response);
 
       // Verify required attributes are present in the server response.
       if (!server_attrs.has_attribute(KMIP_ATTR_NAME_STATE)) {
@@ -575,7 +591,7 @@ namespace kmipclient {
               rf, attributes_item_id, id
           );
       kmipcore::Attributes server_attrs =
-          kmipcore::AttributesParser::parse(attrs_response.getAttributes());
+          attributes_of_object(id, attrs_response);
 
       if (all_attributes) {
         // Merge all server-provided attributes into the secret.
@@ -683,7 +699,7 @@ namespace kmipclient {
           response_for_object<kmipcore::GetAttributesResponseBatchItem>(
               rf, batch_item_id, id
           );
-      return kmipcore::AttributesParser::parse(response.getAttributes());
+      return attributes_of_object(id, response);
     };
 
     try {
