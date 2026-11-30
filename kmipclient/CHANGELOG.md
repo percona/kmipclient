@@ -96,11 +96,9 @@ Unreleased
     algorithms must agree and the material must match each length. The
     parity sizes are accepted only as one 8-byte DES component, or two or
     three 3DES components. A Unique Identifier attribute in a Get
-    Attributes response must also be the requested id. A Get response for
-    an object type kmipcore does not decode (Certificate, Opaque Object,
-    ...) is no longer rejected by GetResponseBatchItem::fromBatchItem();
-    getObjectElement() then returns null, and op_get_key and op_get_secret
-    reject the object by its type.
+    Attributes response must also be the requested id. A preferred-format
+    re-fetch that returns an object type kmipcore does not decode (e.g. an
+    Opaque Object) is skipped too.
 
 Oct, 2026 Version 0.4.0
 
