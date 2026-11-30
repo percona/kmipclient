@@ -74,6 +74,36 @@ namespace kmipclient {
       }
     }
 
+    // Only the Unique Identifier and Object Type of a Get response (1.4
+    // §4.11, 2.0 §6.1.19), read before GetResponseBatchItem, which throws
+    // for an object type kmipcore does not decode.
+    struct GetResponseHeader {
+      std::string unique_identifier;
+      int32_t object_type = 0;
+
+      static GetResponseHeader
+          fromBatchItem(const kmipcore::ResponseBatchItem &item) {
+        kmipcore::detail::expect_operation(
+            item, kmipcore::KMIP_OP_GET, "GetResponseHeader"
+        );
+        const auto payload = kmipcore::detail::require_response_payload(
+            item, "GetResponseHeader"
+        );
+        const auto id =
+            payload->getChild(kmipcore::tag::KMIP_TAG_UNIQUE_IDENTIFIER);
+        const auto type =
+            payload->getChild(kmipcore::tag::KMIP_TAG_OBJECT_TYPE);
+        if (!id || id->type != kmipcore::Type::KMIP_TYPE_TEXT_STRING || !type) {
+          throw kmipcore::KmipException(
+              kmipcore::KMIP_INVALID_ENCODING,
+              "Get response has no Text String Unique Identifier or no "
+              "Object Type"
+          );
+        }
+        return {id->toString(), type->toEnum()};
+      }
+    };
+
     // Reads the response for batch_item_id and checks that it is about the
     // object `requested`.
     template<typename Item>
@@ -538,12 +568,19 @@ namespace kmipclient {
           kmipcore::KMIP_STATUS_SUCCESS) {
         continue;
       }
+      // Identifier and type first: another type of object, even one kmipcore
+      // cannot decode, is skipped like a refusal.
+      const auto header =
+          rf.getResponseByBatchItemId<GetResponseHeader>(get_item_id);
+      expect_requested_object(id, header.unique_identifier, "Get");
+      if (header.object_type != response.getObjectType()) {
+        continue;
+      }
       const auto refetched =
-          response_for_object<kmipcore::GetResponseBatchItem>(
-              rf, get_item_id, id
+          rf.getResponseByBatchItemId<kmipcore::GetResponseBatchItem>(
+              get_item_id
           );
-      if (refetched.getObjectType() == response.getObjectType() &&
-          kmipcore::KeyParser::keyFormatType(refetched) == format) {
+      if (kmipcore::KeyParser::keyFormatType(refetched) == format) {
         if (auto key = in_preferred_format(parse(refetched))) {
           return key;
         }
