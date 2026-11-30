@@ -25,7 +25,9 @@
   #include <csignal>
 #endif
 
+using kmipclient::test::ipv6_loopback_available;
 using kmipclient::test::Loopback;
+using kmipclient::test::set_read_timeout;
 using kmipclient::test::Socket;
 using kmipclient::test::tcp_connect;
 using kmipclient::test::TempDir;
@@ -154,11 +156,44 @@ TEST(TlsTestServerTest, VerifiedClientExchangesData) {
   // No second connection comes, so the wait ends on its timeout.
   EXPECT_FALSE(server.wait_for_completed(2, milliseconds(50)));
   EXPECT_EQ(server.handshakes(), 1);
+  EXPECT_EQ(server.shutdowns(), 1);
   EXPECT_EQ(server.error(), "");
+}
+
+// After a handler's write fails because the client went away, the server
+// frees the connection without SSL_shutdown(): OpenSSL does not allow it
+// after SSL_ERROR_SYSCALL.
+TEST(TlsTestServerTest, NoShutdownAfterAFailedWrite) {
+  TempDir dir;
+  TestCert cert(dir, "server", "IP:127.0.0.1");
+  std::atomic<int> write_error{0};
+  TlsTestServer server(cert, [&write_error](SSL *ssl) {
+    const std::array<std::uint8_t, 1024> chunk{};
+    for (int i = 0; i < 500; ++i) {
+      const int n = SSL_write(ssl, chunk.data(), int(chunk.size()));
+      if (n <= 0) {
+        write_error = SSL_get_error(ssl, n);
+        return;
+      }
+      std::this_thread::sleep_for(milliseconds(10));
+    }
+  });
+
+  {
+    auto client = client_for(server, cert, cert);
+    ASSERT_TRUE(client.connect());
+    ASSERT_TRUE(server.wait_for_handshakes(1));
+  }  // the client closes the connection without reading
+  ASSERT_TRUE(server.wait_for_completed(1, seconds(10)));
+  EXPECT_NE(write_error.load(), 0);
+  EXPECT_EQ(server.shutdowns(), 0);
 }
 
 // With Loopback::IPv6 the server listens on ::1.
 TEST(TlsTestServerTest, Ipv6ServerAcceptsAConnectionToIpv6Loopback) {
+  if (!ipv6_loopback_available()) {
+    GTEST_SKIP() << "the host has no IPv6 loopback";
+  }
   TempDir dir;
   TestCert cert(dir, "server", "IP:::1");
   TlsTestServer server(cert, {}, seconds(5), Loopback::IPv6);
@@ -185,6 +220,9 @@ TEST(TlsTestServerTest, ServerSendsCloseNotify) {
 
   const Socket socket = tcp_connect(server.port());
   ASSERT_TRUE(socket.valid());
+  // A server thread that stopped serving fails the test instead of hanging
+  // it.
+  ASSERT_TRUE(set_read_timeout(socket.get(), seconds(2)));
   std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(
       SSL_CTX_new(TLS_client_method()), SSL_CTX_free
   );

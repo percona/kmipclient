@@ -179,6 +179,32 @@ namespace kmipclient::test {
     socket_t s_;
   };
 
+  /**
+   * Whether a TCP socket can bind the IPv6 loopback address ::1. False when
+   * the host has no IPv6 or no ::1; any other failure throws.
+   */
+  inline bool ipv6_loopback_available() {
+    init_sockets();
+    const Socket s(::socket(AF_INET6, SOCK_STREAM, 0));
+    sockaddr_in6 addr{};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr.s6_addr[15] = 1;  // ::1
+    if (s.valid() &&
+        ::bind(s.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) ==
+            0) {
+      return true;
+    }
+    const int err = socket_error();
+#ifdef _WIN32
+    if (err == WSAEAFNOSUPPORT || err == WSAEADDRNOTAVAIL) {
+#else
+    if (err == EAFNOSUPPORT || err == EADDRNOTAVAIL) {
+#endif
+      return false;
+    }
+    throw std::system_error(err, std::system_category(), "IPv6 loopback check");
+  }
+
   /** A TCP connection to 127.0.0.1:@p port; not valid() when it fails. */
   inline Socket tcp_connect(const std::string &port) {
     init_sockets();
