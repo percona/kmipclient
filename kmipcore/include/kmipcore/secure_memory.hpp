@@ -11,9 +11,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -109,7 +112,10 @@ namespace kmipcore {
    * - Do not destroy it through a pointer to the base class, and do not slice
    *   it into one: the base class destructor does not zero the inline buffer.
    * - operator+ and substr() return plain base_type strings, which are not
-   *   wiped either: construct a secure_string from the result.
+   *   wiped either. A chain such as a + b + c creates several of them, and
+   *   constructing a secure_string from the result wipes only the last one.
+   *   Build sensitive text in a named secure_string with append() or +=
+   *   instead.
    * - The inherited mutators (append(), operator+= ...) return base_type&.
    */
   class secure_string
@@ -121,6 +127,32 @@ namespace kmipcore {
 
     using base_type::base_type;
     secure_string() noexcept = default;
+    /**
+     * Hides the inherited iterator constructor: if reading the range throws,
+     * the characters read so far are wiped, because this delegating
+     * constructor makes the destructor run.
+     */
+    template<std::input_iterator InputIt>
+    secure_string(
+        InputIt first, InputIt last, const allocator_type & /*alloc*/ = {}
+    )
+      : secure_string() {
+      if constexpr (
+          std::contiguous_iterator<InputIt> &&
+          std::is_same_v<std::iter_value_t<InputIt>, char>
+      ) {
+        append(std::to_address(first), static_cast<size_type>(last - first));
+      } else {
+        if constexpr (std::forward_iterator<InputIt>) {
+          reserve(static_cast<size_type>(std::distance(first, last)));
+        }
+        // Not append(first, last): libstdc++ copies an iterator range
+        // through a temporary base_type string, which is not wiped.
+        for (; first != last; ++first) {
+          push_back(static_cast<char>(*first));
+        }
+      }
+    }
     secure_string(const secure_string &) = default;
     secure_string(secure_string &&other) noexcept
       : base_type(std::move(static_cast<base_type &>(other))) {
@@ -168,16 +200,19 @@ namespace kmipcore {
 
     /**
      * Swaps through moves that wipe what they leave behind; the inherited
-     * swap() may copy a short value through an unwiped temporary.
+     * swap() may copy a short value through an unwiped temporary. Also takes
+     * the base_type& that the inherited mutators return.
      */
-    void swap(secure_string &other) noexcept {
-      if (this != &other) {
-        secure_string tmp(std::move(other));
-        other = std::move(*this);
-        *this = std::move(tmp);
+    void swap(base_type &other) noexcept {
+      if (static_cast<base_type *>(this) != &other) {
+        secure_string tmp(std::move(other));  // wipes other
+        other = std::move(static_cast<base_type &>(*this));
+        *this = std::move(tmp);  // wipes what the move left in *this
       }
     }
     friend void swap(secure_string &a, secure_string &b) noexcept { a.swap(b); }
+    friend void swap(secure_string &a, base_type &b) noexcept { a.swap(b); }
+    friend void swap(base_type &a, secure_string &b) noexcept { b.swap(a); }
 
     ~secure_string() { wipe(); }
 

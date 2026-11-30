@@ -131,7 +131,10 @@ namespace kmipcore {
     /** @brief Sets optional authentication password. */
     void setPassword(std::optional<std::string_view> password) {
       if (password) {
-        password_.emplace(password->begin(), password->end());
+        // Copy first: the view may point into the current password, which
+        // the assignment wipes.
+        secure_string copy(password->begin(), password->end());
+        password_ = std::move(copy);
       } else {
         password_.reset();
       }
