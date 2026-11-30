@@ -136,7 +136,9 @@ namespace kmipcore {
     }
     /** @brief Returns KMIP object_type value from response payload. */
     [[nodiscard]] int32_t getObjectType() const { return objectType_; }
-    /** @brief Returns element containing the returned KMIP object content. */
+    /** @brief Returns element containing the returned KMIP object content,
+     * or null for an object type this library does not decode (anything but
+     * Symmetric Key, Secret Data, Private Key and Public Key). */
     [[nodiscard]] std::shared_ptr<Element> getObjectElement() const {
       return objectElement_;
     }

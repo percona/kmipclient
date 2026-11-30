@@ -170,11 +170,13 @@ namespace kmipclient {
      * @param all_attributes When true, fetches all available attributes.
      * @return Decoded key object.
      * @throws kmipcore::KmipException on protocol or server-side failure;
-     * KMIP_OBJECT_MISMATCH when a response is for another object (a
-     * response without a Unique Identifier is not checked);
+     * KMIP_OBJECT_MISMATCH when a response, or a Unique Identifier
+     * attribute in it, is for another object (a Get Attributes response
+     * without a Unique Identifier is not checked);
      * KMIP_INVALID_ENCODING when a symmetric key states no Cryptographic
-     * Length, its material does not match it, or its Key Block and its
-     * attributes state different algorithms or lengths;
+     * Length, its Raw material does not match each length that its Key
+     * Block, Key Value and attributes state (DES and 3DES lengths may leave
+     * out the parity bits), or they state different algorithms;
      * KMIP_NOT_IMPLEMENTED for a key the server returns only in a
      * Transparent Key Format Type, which holds no byte encoding.
      */
@@ -187,8 +189,9 @@ namespace kmipclient {
      * @param all_attributes When true, fetches all available attributes.
      * @return Decoded secret object.
      * @throws kmipcore::KmipException on protocol or server-side failure;
-     * KMIP_OBJECT_MISMATCH when a response is for another object (a Get
-     * Attributes response without a Unique Identifier is not checked).
+     * KMIP_OBJECT_MISMATCH when a response, or a Unique Identifier
+     * attribute in it, is for another object (a Get Attributes response
+     * without a Unique Identifier is not checked).
      */
     [[nodiscard]] Secret
         op_get_secret(const std::string &id, bool all_attributes = false) const;
@@ -216,8 +219,9 @@ namespace kmipclient {
      * @param attr_names Attribute names to fetch (for example "Name", "State").
      * @return Type-safe @ref Attributes bag with the requested attributes.
      * @throws kmipcore::KmipException on protocol or server-side failure;
-     * KMIP_OBJECT_MISMATCH when the response is for another object (a
-     * response without a Unique Identifier is not checked).
+     * KMIP_OBJECT_MISMATCH when the response, or a Unique Identifier
+     * attribute in it, is for another object (a response without a Unique
+     * Identifier is not checked).
      */
     [[nodiscard]] kmipcore::Attributes op_get_attributes(
         const std::string &id, const std::vector<std::string> &attr_names

@@ -31,6 +31,19 @@ namespace kmipcore {
       }
     }
 
+    // The object types get_object_element_for_type() finds.
+    bool is_decoded_object_type(int32_t objectType) {
+      switch (objectType) {
+        case KMIP_OBJTYPE_SYMMETRIC_KEY:
+        case KMIP_OBJTYPE_SECRET_DATA:
+        case KMIP_OBJTYPE_PRIVATE_KEY:
+        case KMIP_OBJTYPE_PUBLIC_KEY:
+          return true;
+        default:
+          return false;
+      }
+    }
+
     [[nodiscard]] std::optional<std::string>
         attribute_name_from_tag_code(int32_t tag_code) {
       switch (static_cast<Tag>(tag_code)) {
@@ -139,7 +152,9 @@ namespace kmipcore {
     result.objectType_ = objectType->toEnum();
     result.objectElement_ =
         get_object_element_for_type(payload, result.objectType_);
-    if (!result.objectElement_) {
+    // An object of a type this library does not decode (Certificate, Opaque
+    // Object, ...) is left to the caller, which can refuse it by type.
+    if (!result.objectElement_ && is_decoded_object_type(result.objectType_)) {
       throw KmipException(
           "GetResponseBatchItem: missing object payload for object type"
       );

@@ -11,6 +11,7 @@
 #include "kmipcore/kmip_basics.hpp"
 #include "kmipcore/kmip_errors.hpp"
 
+#include <algorithm>
 #include <span>
 
 namespace kmipcore {
@@ -28,6 +29,42 @@ namespace kmipcore {
         );
       }
       return bytes->value;
+    }
+
+    // A Symmetric Key may state its algorithm and length twice: in the Key
+    // Value's attributes and in the Key Block itself. The algorithms must
+    // agree, and the material is checked against each stated length (two
+    // lengths may differ for DES and 3DES, with and without parity bits).
+    void check_both_key_block_sources(
+        std::span<const unsigned char> material,
+        int32_t key_format,
+        const Attributes &value_attrs,
+        const Attributes &block_attrs
+    ) {
+      constexpr auto unset = cryptographic_algorithm::KMIP_CRYPTOALG_UNSET;
+      const auto value_alg = value_attrs.algorithm();
+      const auto block_alg = block_attrs.algorithm();
+      if (value_alg != unset && block_alg != unset && value_alg != block_alg) {
+        throw KmipException(
+            KMIP_INVALID_ENCODING,
+            "The Symmetric Key's Cryptographic Algorithm is " +
+                std::to_string(static_cast<int32_t>(block_alg)) +
+                " in its Key Block, but " +
+                std::to_string(static_cast<int32_t>(value_alg)) +
+                " in its Key Value."
+        );
+      }
+      // Each length is checked with whichever algorithm is stated, which
+      // decides whether DES parity sizes apply.
+      const auto algorithm = block_alg != unset ? block_alg : value_alg;
+      for (const Attributes *source : {&value_attrs, &block_attrs}) {
+        Attributes stated;
+        stated.set_algorithm(algorithm);
+        if (const auto length = source->crypto_length()) {
+          stated.set_crypto_length(*length);
+        }
+        KeyParser::checkSymmetricKeyMaterial(material, key_format, stated);
+      }
     }
 
     /** Extract a Key from an element that contains a KeyBlock (Symmetric Key,
@@ -95,22 +132,32 @@ namespace kmipcore {
       }
       Attributes key_attrs = AttributesParser::parse(value_attrs);
 
-      // Algorithm and Length may also appear directly in the Key Block.
+      // Algorithm and Length may also appear directly in the Key Block
+      // (1.4 §2.1.3 Table 7, 2.0 §3.1).
+      Attributes block_attrs;
       if (auto alg_elem =
               key_block->getChild(tag::KMIP_TAG_CRYPTOGRAPHIC_ALGORITHM)) {
-        key_attrs.set_algorithm(
+        block_attrs.set_algorithm(
             checked_cryptographic_algorithm(alg_elem->toEnum())
         );
       }
       if (auto len_elem =
               key_block->getChild(tag::KMIP_TAG_CRYPTOGRAPHIC_LENGTH)) {
-        key_attrs.set_crypto_length(len_elem->toInt());
+        block_attrs.set_crypto_length(len_elem->toInt());
       }
 
       if (key_type == KeyType::SYMMETRIC_KEY) {
-        KeyParser::checkSymmetricKeyMaterial(
-            kv, key_format->toEnum(), key_attrs
+        check_both_key_block_sources(
+            kv, key_format->toEnum(), key_attrs, block_attrs
         );
+      }
+      // The Key Block's own fields win: the checks above passed both.
+      if (block_attrs.algorithm() !=
+          cryptographic_algorithm::KMIP_CRYPTOALG_UNSET) {
+        key_attrs.set_algorithm(block_attrs.algorithm());
+      }
+      if (const auto length = block_attrs.crypto_length()) {
+        key_attrs.set_crypto_length(*length);
       }
 
       Key key(kv, key_type, std::move(key_attrs));
@@ -137,12 +184,25 @@ namespace kmipcore {
     // 64-bit: the length comes from the server and may be anything.
     const int64_t stated = *length;
     const auto bits = static_cast<int64_t>(material.size()) * 8;
+    // DES and 3DES material may carry a parity bit in each byte (1.4
+    // §2.1.3, 2.0 §3.1: "3DES keys are typically from 112 to 192 bits"):
+    // one 8-byte component for DES, two or three for 3DES.
+    struct ParitySize {
+      cryptographic_algorithm algorithm;
+      int64_t stated;
+      int64_t bits;
+    };
+    static constexpr ParitySize parity_sizes[] = {
+        {cryptographic_algorithm::KMIP_CRYPTOALG_DES, 56, 64},
+        {cryptographic_algorithm::KMIP_CRYPTOALG_TRIPLE_DES, 112, 128},
+        {cryptographic_algorithm::KMIP_CRYPTOALG_TRIPLE_DES, 168, 192},
+    };
     const auto algorithm = attributes.algorithm();
-    const bool parity_allowed =
-        algorithm == cryptographic_algorithm::KMIP_CRYPTOALG_DES ||
-        algorithm == cryptographic_algorithm::KMIP_CRYPTOALG_TRIPLE_DES;
     if (bits == stated ||
-        (parity_allowed && stated % 7 == 0 && bits == stated / 7 * 8)) {
+        std::ranges::any_of(parity_sizes, [&](const ParitySize &p) {
+          return p.algorithm == algorithm && p.stated == stated &&
+                 p.bits == bits;
+        })) {
       return;
     }
     throw KmipException(
