@@ -361,18 +361,30 @@ namespace kmipclient {
   struct ServerHost {
     // For the certificate check and SNI: a DNS name or an IP address.
     std::string name;
-    // For BIO_set_conn_hostname(): the name, with an IPv6 address in
-    // brackets, so that OpenSSL does not read its last part as a port.
+    // For BIO_set_conn_hostname(): the name, with an IPv6 address (and its
+    // zone ID) in brackets, so that OpenSSL does not read its last part as
+    // a port.
     std::string address;
   };
 
+  // Letters, digits, '-' and '.' (RFC 1123 host names), and '_', which some
+  // DNS names have. Not locale dependent, unlike std::isalnum().
+  static bool is_host_name(const std::string &name) {
+    return !name.empty() && std::all_of(name.begin(), name.end(), [](char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
+    });
+  }
+
   // The host is a DNS name or an IP address; an IPv6 address may be in
-  // brackets. Throws for anything else, before OpenSSL sees it: OpenSSL
-  // parses the host as "host:port", and connects to the local host when no
-  // host name is left (for "", ":5696", "[]" or "*") or when it cannot parse
-  // the host at all (for "a:b:c" or "["). A NUL byte would cut the name
-  // short. The port is a parameter of its own, so a host with a port is
-  // refused too.
+  // brackets, and may have a zone ID ("fe80::1%eth0"), which only the socket
+  // uses. Throws for anything else, before OpenSSL sees it: OpenSSL parses
+  // the host as "host:port", and connects to the local host when no host
+  // name is left (for "", ":5696", "[]" or "*") or when it cannot parse the
+  // host at all (for "a:b:c" or "["). A NUL byte would cut the name short.
+  // The port is a parameter of its own, so a host with a port is refused
+  // too, and so is a name with characters no host name has, such as a space
+  // or a '/'.
   static ServerHost parse_server_host(const std::string &host) {
     if (host.empty()) {
       throw KmipIOException(
@@ -390,13 +402,17 @@ namespace kmipclient {
 
     const bool bracketed =
         host.size() >= 2 && host.front() == '[' && host.back() == ']';
-    const std::string name = bracketed ? host.substr(1, host.size() - 2) : host;
+    const std::string inner =
+        bracketed ? host.substr(1, host.size() - 2) : host;
+    const std::size_t percent = inner.find('%');
+    const bool has_zone = percent != std::string::npos;
+    const std::string name = inner.substr(0, percent);
     // An IPv6 address has at least two colons; a2i_IPADDRESS() also takes
     // ":" alone, as "::".
-    const bool ipv6 =
-        std::count(name.begin(), name.end(), ':') >= 2 && is_ip_address(name);
-    const bool valid =
-        ipv6 || (!bracketed && name.find_first_of(":[]*") == std::string::npos);
+    const bool ipv6 = std::count(name.begin(), name.end(), ':') >= 2 &&
+                      is_ip_address(name) &&
+                      (!has_zone || is_host_name(inner.substr(percent + 1)));
+    const bool valid = ipv6 || (!bracketed && !has_zone && is_host_name(name));
     if (!valid) {
       throw KmipIOException(
           kmipcore::KMIP_IO_FAILURE,
@@ -405,7 +421,7 @@ namespace kmipclient {
               "in brackets; the port is a separate parameter)"
       );
     }
-    return {name, ipv6 ? "[" + name + "]" : name};
+    return {name, ipv6 ? "[" + inner + "]" : name};
   }
 
   bool NetClientOpenSSL::connect() {
