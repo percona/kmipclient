@@ -37,14 +37,20 @@ Unreleased
     kmipcore::secure_string is now a class derived from std::basic_string
     (it was an alias): its destructor, move constructors and assignments,
     assign() from an rvalue and swap() also zero the buffer inside the
-    object that holds short values, which the allocator never sees. Moving
+    object that holds short values, which the allocator never sees; so does
+    its iterator-range constructor when reading the range throws. swap()
+    and the free swap() also take the base-class reference that the
+    inherited mutators return. Moving
     from a secure_string::base_type rvalue wipes that string too; a
     std::string is copied and left as it was. New:
     secure_string::wipe() and std::hash<secure_string>. Source changes: do
     not destroy or slice a secure_string through its base class; operator+
-    and substr() return the plain base string; the inherited mutators
+    and substr() return the plain base string (build sensitive text with
+    append() or += on a named secure_string, not with a chain of +); the
+    inherited mutators
     (append(), operator+= ...) return a reference to the base class; there
     is no std::formatter for it (format std::string_view(s) instead).
+    RequestHeader::setPassword() accepts a view into the current password.
 
 Oct, 2026 Version 0.4.0
 
