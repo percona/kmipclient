@@ -30,11 +30,11 @@ namespace kmipclient::detail {
 
   /**
    * Waits with poll() until the BIO can make progress, but not past
-   * deadline. Throws KmipIOException when the deadline has already passed,
-   * so a caller that retries the BIO call after every return is bounded by
-   * it. Returns early when a signal interrupts the wait, and after at most
-   * INT_MAX ms; the caller's retry then waits again for the time that is
-   * left.
+   * deadline. Throws KmipIOException when the deadline has already passed.
+   * Also returns when the wait reaches the deadline, so the caller checks
+   * the deadline itself before each attempt. Returns early when a signal
+   * interrupts the wait, and after at most INT_MAX ms; the caller's retry
+   * then waits again for the time that is left.
    * @param exchange_deadline the deadline is the one set around a
    *        request/response exchange (possibly by the caller), not now +
    *        timeout_ms; the message then does not quote timeout_ms.

@@ -305,8 +305,8 @@ namespace kmipclient {
               socket_error_string(last_socket_error())
       );
     }
-    // Ready, or the wait ended (poll_ret == 0): the caller's retry either
-    // makes progress or comes back here and finds the deadline passed.
+    // Ready, or the wait ended (poll_ret == 0): the caller checks the
+    // deadline before its next attempt.
   }
 
   bool NetClientOpenSSL::checkConnected() {
@@ -444,9 +444,17 @@ namespace kmipclient {
         );
       }
 
-      const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(m_timeout_ms);
+      const auto deadline =
+          NetClient::Clock::now() + std::chrono::milliseconds(m_timeout_ms);
+      // As in io_with_deadline(): the deadline is checked before every
+      // attempt, so no attempt starts after it, even when the wait before
+      // it ended late.
       for (;;) {
+        if (NetClient::Clock::now() >= deadline) {
+          detail::throw_deadline_passed(
+              "connect/handshake", m_timeout_ms, false
+          );
+        }
         ERR_clear_error();
         const int connect_ret = BIO_do_connect(new_bio.get());
         if (connect_ret == 1) {
