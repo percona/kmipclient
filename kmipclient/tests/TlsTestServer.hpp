@@ -447,7 +447,10 @@ namespace kmipclient::test {
     /** Connections whose TLS handshake completed on the server side. */
     [[nodiscard]] int handshakes() const { return handshakes_.load(); }
 
-    /** Connections whose handler returned (or threw). */
+    /**
+     * Connections whose handler returned (or threw), counted once the server
+     * has decided on SSL_shutdown(): shutdowns() includes them by then.
+     */
     [[nodiscard]] int completed() const { return completed_.load(); }
 
     /** Connections the server closed with SSL_shutdown() (close_notify). */
@@ -577,7 +580,6 @@ namespace kmipclient::test {
               record_error("unknown exception");
             }
           }
-          ++completed_;
           // SSL_shutdown(3): not after a fatal error, SSL_ERROR_SYSCALL (a
           // failed socket read or write) or SSL_ERROR_SSL (which leaves the
           // connection in the init state).
@@ -585,6 +587,9 @@ namespace kmipclient::test {
             ++shutdowns_;
             SSL_shutdown(ssl);
           }
+          // Last, so that shutdowns() is final once wait_for_completed()
+          // returns.
+          ++completed_;
         }
       }
       // Nothing from this connection is left for the next one.
