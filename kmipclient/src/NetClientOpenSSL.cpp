@@ -468,6 +468,17 @@ namespace kmipclient {
     });
   }
 
+  // Hex digits, ':' and '.', which an IPv6 address ending in an IPv4 address
+  // has. a2i_IPADDRESS() reads that IPv4 part with sscanf(), so it alone
+  // would also take spaces and signs there (OpenSSL 1.1.1 and 3.0), and on
+  // 1.1.1 characters after it.
+  static bool has_only_ipv6_characters(const std::string &name) {
+    return std::all_of(name.begin(), name.end(), [](char c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+             (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+    });
+  }
+
   // The host is a DNS name or an IP address; an IPv6 address may be in
   // brackets, and may have a zone ID ("fe80::1%eth0"), which only the socket
   // uses. Throws for anything else, before OpenSSL sees it: OpenSSL parses
@@ -502,7 +513,7 @@ namespace kmipclient {
     // An IPv6 address has at least two colons; a2i_IPADDRESS() also takes
     // ":" alone, as "::".
     const bool ipv6 = std::count(name.begin(), name.end(), ':') >= 2 &&
-                      is_ip_address(name) &&
+                      has_only_ipv6_characters(name) && is_ip_address(name) &&
                       (!has_zone || is_host_name(inner.substr(percent + 1)));
     const bool valid = ipv6 || (!bracketed && !has_zone && is_host_name(name));
     if (!valid) {
