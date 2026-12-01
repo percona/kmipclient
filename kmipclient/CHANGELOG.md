@@ -74,8 +74,11 @@ Unreleased
     Block and its Key Value both state an algorithm or a length, the
     algorithms must agree and the material must match each length. The
     parity sizes are accepted only as one 8-byte DES component, or two or
-    three 3DES components. A Unique Identifier attribute in a Get
-    Attributes response must also be the requested id. A preferred-format
+    three 3DES components, and only when the Key Block or its Key Value
+    states the algorithm. A Unique Identifier attribute in a Get
+    Attributes response must also be the requested id, and one in a Key
+    Value must be the Get response's (KMIP_OBJECT_MISMATCH; a value that
+    is not a Text String is KMIP_INVALID_ENCODING). A preferred-format
     re-fetch that returns an object type kmipcore does not decode (e.g. an
     Opaque Object) is skipped too.
 
