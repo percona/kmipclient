@@ -465,6 +465,13 @@ TEST(NetClientDeadlineTest, FloodOfControlRecordsIsBounded) {
         300
     );
     const Outcome outcome = timed_exchange(peer.client, kmip_message());
+    // The handler may not have run yet: 0 is no version, so wait for it
+    // and fail if it never comes, rather than skip.
+    const auto until = Clock::now() + 5s;
+    while (version == 0 && Clock::now() < until) {
+      std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_NE(version, 0) << "the server's handler did not run";
     if (version != TLS1_3_VERSION) {
       GTEST_SKIP() << "TLS 1.3 was not negotiated (the OpenSSL "
                       "configuration may limit the version)";
