@@ -100,6 +100,11 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
       {"kms.example%1", invalid("kms.example%1")},
       {"[::1%]", invalid("[::1%]")},
       {"[::1%a b]", invalid("[::1%a b]")},
+      // OpenSSL 1.1.1 and 3.0 parse these as IPv6 addresses.
+      {"::ffff:127.0.0.1 ", invalid("::ffff:127.0.0.1 ")},
+      {"::ffff:+127.+0.+0.+1", invalid("::ffff:+127.+0.+0.+1")},
+      {"[::ffff:127.0.0.1 ]", invalid("[::ffff:127.0.0.1 ]")},
+      {"::ffff:127.0.0.1x", invalid("::ffff:127.0.0.1x")},
   };
   const NetClientOpenSSL::TlsVerificationOptions options[] = {
       {true, true}, {false, false}
@@ -120,6 +125,15 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
       );
     }
   }
+
+  // Control: an IPv6 address that ends in an IPv4 address passes the host
+  // check and fails only at the missing certificate files.
+  expect_refused("::ffff:127.0.0.1", "Loading client certificate failed", [] {
+    NetClientOpenSSL client(
+        "::ffff:127.0.0.1", "1", "no-cert.pem", "no-key.pem", "no-ca.pem", 2000
+    );
+    client.connect();
+  });
 
   expect_refused("Kmip", empty, [] {
     kmipclient::Kmip kmip(
