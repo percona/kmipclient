@@ -507,21 +507,79 @@ namespace {
     std::string_view text_;
     std::size_t pos_ = 0;
   };
+
+  // An input iterator only by its iterator_category: its operator* is not
+  // const, so it is not a std::input_iterator. Gives its text, then fails
+  // the next read; it never equals the end iterator.
+  class LegacyFailingIterator {
+  public:
+    using iterator_category = std::input_iterator_tag;
+    using value_type = char;
+    using difference_type = std::ptrdiff_t;
+    using pointer = const char *;
+    using reference = const char &;
+
+    LegacyFailingIterator() = default;  // the end
+    explicit LegacyFailingIterator(std::string_view text)
+      : text_(text), end_(false) {}
+
+    reference operator*() {
+      if (pos_ == text_.size()) {
+        throw std::runtime_error("read failed");
+      }
+      return text_[pos_];
+    }
+    LegacyFailingIterator &operator++() {
+      ++pos_;
+      return *this;
+    }
+    LegacyFailingIterator operator++(int) {
+      LegacyFailingIterator before = *this;
+      ++pos_;
+      return before;
+    }
+    bool operator==(const LegacyFailingIterator &other) const {
+      return end_ == other.end_;
+    }
+    bool operator!=(const LegacyFailingIterator &other) const {
+      return !(*this == other);
+    }
+
+  private:
+    std::string_view text_;
+    std::size_t pos_ = 0;
+    bool end_ = true;
+  };
 }  // namespace
 
 void testSecureStringFailedIteratorConstructionIsWiped() {
-  alignas(secure_string) StringStorage storage{};
-  FailingStreamBuf in(kShortSecret);
-  bool threw = false;
-  try {
-    new (storage.data()) secure_string(
-        std::istreambuf_iterator<char>(&in), std::istreambuf_iterator<char>()
-    );
-  } catch (const std::runtime_error &) {
-    threw = true;
+  // A std::input_iterator, and an older iterator that is not one.
+  using Construct = void (*)(void *at);
+  const Construct constructions[] = {
+      +[](void *at) {
+        FailingStreamBuf in(kShortSecret);
+        new (at) secure_string(
+            std::istreambuf_iterator<char>(&in),
+            std::istreambuf_iterator<char>()
+        );
+      },
+      +[](void *at) {
+        new (at) secure_string(
+            LegacyFailingIterator(kShortSecret), LegacyFailingIterator()
+        );
+      },
+  };
+  for (const auto construct : constructions) {
+    alignas(secure_string) StringStorage storage{};
+    bool threw = false;
+    try {
+      construct(storage.data());
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    EXPECT(threw);
+    EXPECT(!storage_holds(storage, kShortSecret));
   }
-  EXPECT(threw);
-  EXPECT(!storage_holds(storage, kShortSecret));
 
   const std::string_view text("abc");
   EXPECT(secure_string(text.begin(), text.end()) == "abc");
