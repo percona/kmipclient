@@ -55,6 +55,10 @@ namespace {
     std::optional<std::string> attributes_id = std::string(kRequestedId);
     // A Unique Identifier attribute in the Get Attributes response.
     std::optional<std::string> id_attribute;
+    // A Unique Identifier attribute in the Key Value: a KMIP 1.4 Attribute
+    // structure, or in the KMIP 2.0 Attributes structure.
+    std::optional<std::string> value_id;
+    bool value_id_v2 = false;
   };
 
   Behavior secret_data() {
@@ -171,9 +175,24 @@ namespace {
         }
       };
       add_lengths(block, b_.algorithm, b_.length);
-      if (b_.value_algorithm || b_.value_length) {
+      if (b_.value_id && !b_.value_id_v2) {
+        add(value,
+            attribute(
+                "Unique Identifier",
+                *b_.value_id == kIntegerId
+                    ? E::createInteger(tag::KMIP_TAG_ATTRIBUTE_VALUE, 1)
+                    : E::createTextString(
+                          tag::KMIP_TAG_ATTRIBUTE_VALUE, *b_.value_id
+                      )
+            ));
+      }
+      if (b_.value_algorithm || b_.value_length ||
+          (b_.value_id && b_.value_id_v2)) {
         auto attributes = E::createStructure(tag::KMIP_TAG_ATTRIBUTES);
         add_lengths(attributes, b_.value_algorithm, b_.value_length);
+        if (b_.value_id && b_.value_id_v2) {
+          add(attributes, unique_id(*b_.value_id));
+        }
         add(value, attributes);
       }
 
@@ -297,7 +316,15 @@ namespace {
 
 TEST(GetResponseCheckTest, ResponseForAnotherObjectIsRejected) {
   // Which identifier names another object.
-  enum class Wrong { get, get_attributes, id_attribute };
+  // value_id_v14 and value_id_v20: the attributes in the Key Value are the
+  // object's own (KMIP 1.4 §2.1.4, 2.0 §3.2), in either form.
+  enum class Wrong {
+    get,
+    get_attributes,
+    id_attribute,
+    value_id_v14,
+    value_id_v20
+  };
   struct Case {
     Op op;
     Wrong wrong;
@@ -306,9 +333,13 @@ TEST(GetResponseCheckTest, ResponseForAnotherObjectIsRejected) {
       {Op::get_key, Wrong::get},
       {Op::get_key, Wrong::get_attributes},
       {Op::get_key, Wrong::id_attribute},
+      {Op::get_key, Wrong::value_id_v14},
+      {Op::get_key, Wrong::value_id_v20},
       {Op::get_key_all_attributes, Wrong::get},
       {Op::get_key_all_attributes, Wrong::get_attributes},
       {Op::get_key_all_attributes, Wrong::id_attribute},
+      {Op::get_key_all_attributes, Wrong::value_id_v14},
+      {Op::get_key_all_attributes, Wrong::value_id_v20},
       {Op::get_secret, Wrong::get},
       {Op::get_secret, Wrong::get_attributes},
       {Op::get_secret, Wrong::id_attribute},
@@ -330,6 +361,11 @@ TEST(GetResponseCheckTest, ResponseForAnotherObjectIsRejected) {
         case Wrong::id_attribute:
           b.id_attribute = "key-B";
           break;
+        case Wrong::value_id_v14:
+        case Wrong::value_id_v20:
+          b.value_id = "key-B";
+          b.value_id_v2 = cases[i].wrong == Wrong::value_id_v20;
+          break;
       }
       const auto out = run(cases[i].op, b, version);
       EXPECT_EQ(out.code, kmipcore::KMIP_OBJECT_MISMATCH)
@@ -339,6 +375,10 @@ TEST(GetResponseCheckTest, ResponseForAnotherObjectIsRejected) {
       // Control: the attribute naming the requested object is accepted.
       if (cases[i].wrong == Wrong::id_attribute) {
         b.id_attribute = kRequestedId;
+        EXPECT_EQ(run(cases[i].op, b, version).error, "") << "case " << i;
+      }
+      if (b.value_id) {
+        b.value_id = kRequestedId;
         EXPECT_EQ(run(cases[i].op, b, version).error, "") << "case " << i;
       }
     }
@@ -395,10 +435,12 @@ TEST(GetResponseCheckTest, IdentifierForms) {
     std::string get_id;
     std::optional<std::string> attributes_id;
     std::string expected;  // part of the error; "" when accepted
+    std::optional<std::string> value_id = std::nullopt;  // KMIP 2.0 form
   };
   const std::vector<Case> cases{
       {kIntegerId, kRequestedId, "not a Text String"},
       {kRequestedId, kIntegerId, "not a Text String"},
+      {kRequestedId, kRequestedId, "not a Text String", kIntegerId},
       {kRequestedId, std::nullopt, ""},  // Get Attributes may omit it
       // A long identifier is shortened in the message.
       {std::string(1000, 'x'), kRequestedId, std::string(64, 'x') + "...'"},
@@ -411,6 +453,8 @@ TEST(GetResponseCheckTest, IdentifierForms) {
     Behavior b;
     b.get_id = c.get_id;
     b.attributes_id = c.attributes_id;
+    b.value_id = c.value_id;
+    b.value_id_v2 = true;
     const auto error = run(Op::get_key, b).error;
     if (c.expected.empty()) {
       EXPECT_EQ(error, "");
@@ -428,7 +472,7 @@ TEST(GetResponseCheckTest, SymmetricKeyMaterialMatchesItsLength) {
   constexpr int32_t TDES = kmipcore::KMIP_CRYPTOALG_TRIPLE_DES;
   constexpr std::nullopt_t none = std::nullopt;
   struct Case {
-    int32_t algorithm;
+    std::optional<int32_t> algorithm;  // in the Key Block
     std::optional<int32_t> block_length;
     std::optional<int32_t> attributes_length;
     std::size_t bytes;
@@ -463,6 +507,10 @@ TEST(GetResponseCheckTest, SymmetricKeyMaterialMatchesItsLength) {
       {TDES, 192, 168, 24, ""},
       {TDES, INT32_MAX, none, 24, "Cryptographic Length is"},
       {TDES, -8, none, 24, "Cryptographic Length is"},
+      // A Key Block that states a length SHALL state the algorithm too
+      // (KMIP 1.4 §2.1.3 Table 7, 2.0 §3.1 Table 12). Without it the parity
+      // size is refused, even though Get Attributes states 3DES.
+      {none, 168, 168, 24, "Cryptographic Length is 168", TDES},
       // The length in Get Attributes is checked too, and is enough alone.
       {AES, none, 256, 32, ""},
       {AES, none, 256, 1, "Cryptographic Length is 256"},
