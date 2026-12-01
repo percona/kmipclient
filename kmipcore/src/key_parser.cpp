@@ -8,11 +8,15 @@
 #include "kmipcore/key_parser.hpp"
 
 #include "kmipcore/attributes_parser.hpp"
+#include "kmipcore/kmip_attribute_names.hpp"
 #include "kmipcore/kmip_basics.hpp"
 #include "kmipcore/kmip_errors.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace kmipcore {
 
@@ -67,12 +71,54 @@ namespace kmipcore {
       }
     }
 
+    // The attributes encapsulated in a Key Value are the object's own (1.4
+    // §2.1.4, 2.0 §3.2), and an object has one Unique Identifier, which
+    // never changes (1.4 §3.1, 2.0 §4.51): one among them must be the Get
+    // response's. Only a Text String names an object; the 2.0 Enumeration
+    // and Integer forms refer to other batch items (2.0 Table 130).
+    void check_encapsulated_unique_identifier(
+        const std::vector<std::shared_ptr<Element>> &value_attrs,
+        const std::string &unique_identifier
+    ) {
+      for (const auto &attribute : value_attrs) {
+        std::shared_ptr<Element> value;
+        if (attribute->tag == tag::KMIP_TAG_UNIQUE_IDENTIFIER) {
+          value = attribute;  // KMIP 2.0
+        } else if (attribute->tag == tag::KMIP_TAG_ATTRIBUTE) {
+          // KMIP 1.4, with the old name AttributesParser also reads.
+          const auto name = attribute->getChild(tag::KMIP_TAG_ATTRIBUTE_NAME);
+          if (!name || name->type != Type::KMIP_TYPE_TEXT_STRING ||
+              (name->toString() != KMIP_ATTR_NAME_UNIQUE_IDENTIFIER &&
+               name->toString() != KMIP_ATTR_NAME_UNIQUE_IDENTIFIER_ALT)) {
+            continue;
+          }
+          value = attribute->getChild(tag::KMIP_TAG_ATTRIBUTE_VALUE);
+        } else {
+          continue;
+        }
+        if (!value || value->type != Type::KMIP_TYPE_TEXT_STRING) {
+          throw KmipException(
+              KMIP_INVALID_ENCODING,
+              "The Unique Identifier in the Key Value is not a Text String."
+          );
+        }
+        if (value->toString() != unique_identifier) {
+          throw KmipException(
+              KMIP_OBJECT_MISMATCH,
+              "The Unique Identifier in the Key Value is not the one of the "
+              "Get response."
+          );
+        }
+      }
+    }
+
     /** Extract a Key from an element that contains a KeyBlock (Symmetric Key,
      * Private Key, Public Key). */
     Key parse_key_from_key_block_holder(
         const std::shared_ptr<Element> &object_element,
         KeyType key_type,
-        const char *type_name
+        const char *type_name,
+        const std::string &unique_identifier
     ) {
       auto key_block = object_element->getChild(tag::KMIP_TAG_KEY_BLOCK);
       if (!key_block) {
@@ -130,6 +176,7 @@ namespace kmipcore {
         const auto &typed = attributes->asStructure()->items;
         value_attrs.insert(value_attrs.end(), typed.begin(), typed.end());
       }
+      check_encapsulated_unique_identifier(value_attrs, unique_identifier);
       Attributes key_attrs = AttributesParser::parse(value_attrs);
 
       // Algorithm and Length may also appear directly in the Key Block
@@ -214,7 +261,7 @@ namespace kmipcore {
   }
 
   Key KeyParser::parseGetKeyResponse(const GetResponseBatchItem &item) {
-    return parseResponse(item.getResponsePayload());
+    return parseResponse(item.getResponsePayload(), item.getUniqueIdentifier());
   }
 
   std::optional<int32_t>
@@ -279,7 +326,10 @@ namespace kmipcore {
     return secret;
   }
 
-  Key KeyParser::parseResponse(const std::shared_ptr<Element> &payload) {
+  Key KeyParser::parseResponse(
+      const std::shared_ptr<Element> &payload,
+      const std::string &unique_identifier
+  ) {
     if (payload == nullptr) {
       throw KmipException(KMIP_INVALID_ENCODING, "Missing response payload.");
     }
@@ -342,7 +392,7 @@ namespace kmipcore {
       }
 
       return parse_key_from_key_block_holder(
-          object_element, m.key_type, m.name
+          object_element, m.key_type, m.name, unique_identifier
       );
     }
 
