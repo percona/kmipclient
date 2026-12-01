@@ -115,8 +115,18 @@ namespace kmipcore {
    *   wiped either. A chain such as a + b + c creates several of them, and
    *   constructing a secure_string from the result wipes only the last one.
    *   Build sensitive text in a named secure_string with append() or +=
-   *   instead.
+   *   instead, from a pointer and length, a string_view or another string.
+   * - append(), assign(), insert() and replace() with a range of iterators
+   *   other than pointers may first copy the range into a temporary
+   *   base_type string (libstdc++ does), which is not wiped. Construct a
+   *   secure_string from the range instead.
    * - The inherited mutators (append(), operator+= ...) return base_type&.
+   *   Call swap() on a named secure_string, as in s.swap(other): on the
+   *   result of a mutator, as in s.append(x).swap(other), it is the
+   *   base_type swap().
+   * - From C++23, substr() && and the basic_string(basic_string &&, pos, ...)
+   *   constructor are inherited too; neither wipes the string it takes the
+   *   value from.
    */
   class secure_string
     : public std::
@@ -130,12 +140,19 @@ namespace kmipcore {
     /**
      * Hides the inherited iterator constructor: if reading the range throws,
      * the characters read so far are wiped, because this delegating
-     * constructor makes the destructor run.
+     * constructor makes the destructor run. Takes the iterators the
+     * inherited one takes: a std::input_iterator, or an older iterator whose
+     * iterator_category is an input iterator one (its operator* may not be
+     * const).
      */
-    template<std::input_iterator InputIt>
-    secure_string(
-        InputIt first, InputIt last, const allocator_type & /*alloc*/ = {}
-    )
+    template<typename InputIt>
+        requires std::input_iterator<InputIt> ||
+        std::is_convertible_v<
+            typename std::iterator_traits<InputIt>::iterator_category,
+            std::input_iterator_tag>
+        secure_string(
+            InputIt first, InputIt last, const allocator_type & /*alloc*/ = {}
+        )
       : secure_string() {
       if constexpr (
           std::contiguous_iterator<InputIt> &&
@@ -201,7 +218,7 @@ namespace kmipcore {
     /**
      * Swaps through moves that wipe what they leave behind; the inherited
      * swap() may copy a short value through an unwiped temporary. Also takes
-     * the base_type& that the inherited mutators return.
+     * the base_type& that the inherited mutators return, as the argument.
      */
     void swap(base_type &other) noexcept {
       if (static_cast<base_type *>(this) != &other) {
