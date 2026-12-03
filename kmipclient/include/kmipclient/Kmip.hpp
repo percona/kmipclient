@@ -43,10 +43,8 @@ namespace kmipclient {
      * @param version KMIP protocol version to use for requests.
      * @param logger Optional KMIP protocol logger.
      * @param tls_verification TLS peer/hostname verification settings applied
-     *        before the OpenSSL transport connects. Defaults to {true, true}
-     *        (server certificate chain and host name both verified), as for
-     *        NetClientOpenSSL and KmipClientPool; callers that need to relax
-     *        the checks must pass the options explicitly.
+     *        before the OpenSSL transport connects. By default both the
+     *        server certificate and the host name are verified.
      * @param close_on_destroy When true (default), closes the transport on
      *        Kmip destruction. Set to false to keep transport alive after
      *        Kmip destruction.
