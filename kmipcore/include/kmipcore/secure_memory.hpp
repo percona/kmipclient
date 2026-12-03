@@ -94,39 +94,19 @@ namespace kmipcore {
   /**
    * @brief String whose storage is zeroed when it is released.
    *
-   * A std::basic_string with @ref secure_allocator, so heap storage is
-   * zeroed when it is freed. Short values (up to 15 characters with
-   * libstdc++, 22 with libc++) live in a buffer inside the string object
-   * instead, which the allocator never sees: the destructor, the move
-   * constructors and assignments, assign() from an rvalue and swap() zero
-   * that buffer too, so no copy of the value is left in the object once it
-   * is destroyed or moved from. While it is alive, clear(), a shorter
-   * assignment or growth to the heap may leave bytes in the inline buffer
-   * until then; wipe() removes them at once.
+   * A std::basic_string with @ref secure_allocator. The destructor, moves
+   * and swap() also zero the short-string buffer inside the object, which
+   * the allocator never sees, and moves wipe the string they take the value
+   * from. clear() and shorter assignments may leave old bytes until then;
+   * wipe() empties the string and zeroes it at once.
    *
-   * Moving from a base_type rvalue (a string with the same allocator) wipes
-   * that string as well. A std::string has a different allocator: it is
-   * copied, not moved, and stays as it was; wiping it is up to its owner.
-   *
-   * Use it as a std::basic_string, with these limits:
-   * - Do not destroy it through a pointer to the base class, and do not slice
-   *   it into one: the base class destructor does not zero the inline buffer.
-   * - operator+ and substr() return plain base_type strings, which are not
-   *   wiped either. A chain such as a + b + c creates several of them, and
-   *   constructing a secure_string from the result wipes only the last one.
-   *   Build sensitive text in a named secure_string with append() or +=
-   *   instead, from a pointer and length, a string_view or another string.
-   * - append(), assign(), insert() and replace() with a range of iterators
-   *   other than pointers may first copy the range into a temporary
-   *   base_type string (libstdc++ does), which is not wiped. Construct a
-   *   secure_string from the range instead.
-   * - The inherited mutators (append(), operator+= ...) return base_type&.
-   *   Call swap() on a named secure_string, as in s.swap(other): on the
-   *   result of a mutator, as in s.append(x).swap(other), it is the
-   *   base_type swap().
-   * - From C++23, substr() && and the basic_string(basic_string &&, pos, ...)
-   *   constructor are inherited too; neither wipes the string it takes the
-   *   value from.
+   * Strings of the base class are not wiped. For sensitive text:
+   * - build it in a named secure_string with append() or +=, not with
+   *   operator+ or substr();
+   * - construct a secure_string from an iterator range rather than passing
+   *   the range to append(), assign(), insert() or replace();
+   * - call swap() on the secure_string, not on the result of a mutator;
+   * - do not slice it, or destroy it through a pointer to the base class.
    */
   class secure_string
     : public std::
@@ -137,14 +117,8 @@ namespace kmipcore {
 
     using base_type::base_type;
     secure_string() noexcept = default;
-    /**
-     * Hides the inherited iterator constructor: if reading the range throws,
-     * the characters read so far are wiped, because this delegating
-     * constructor makes the destructor run. Takes the iterators the
-     * inherited one takes: a std::input_iterator, or an older iterator whose
-     * iterator_category is an input iterator one (its operator* may not be
-     * const).
-     */
+    // Hides the inherited iterator constructor, so that the characters read
+    // are wiped if reading the range throws. Takes the same iterators.
     template<typename InputIt>
         requires std::input_iterator<InputIt> ||
         std::is_convertible_v<
@@ -163,8 +137,8 @@ namespace kmipcore {
         if constexpr (std::forward_iterator<InputIt>) {
           reserve(static_cast<size_type>(std::distance(first, last)));
         }
-        // Not append(first, last): libstdc++ copies an iterator range
-        // through a temporary base_type string, which is not wiped.
+        // Not append(first, last): the standard library may copy the range
+        // through a temporary string, which is not wiped.
         for (; first != last; ++first) {
           push_back(static_cast<char>(*first));
         }
@@ -176,14 +150,12 @@ namespace kmipcore {
       other.wipe();
     }
     secure_string(const base_type &other) : base_type(other) {}
-    /** Takes the value of a base_type rvalue and wipes that string. */
     secure_string(base_type &&other) noexcept : base_type(std::move(other)) {
       wipe(other);
     }
-    // Allocator-extended moves: they hide the inherited one, which does not
-    // wipe the source. The secure_string&& overloads of these and of
-    // assign() must be exact matches: otherwise libc++ prefers its
-    // string_view template, taking const T&, and copies.
+    // These hide the inherited allocator-extended move, which does not wipe
+    // the source. The secure_string&& overloads here and in assign() keep
+    // libc++ from picking its string_view template, which copies.
     secure_string(base_type &&other, const allocator_type &alloc)
       : base_type(std::move(other), alloc) {
       wipe(other);
@@ -196,7 +168,6 @@ namespace kmipcore {
       return *this = static_cast<base_type &&>(other);
     }
     using base_type::operator=;
-    /** Takes the value of a base_type rvalue and wipes that string. */
     secure_string &operator=(base_type &&other) noexcept {
       if (static_cast<base_type *>(this) != &other) {
         wipe();
@@ -207,7 +178,6 @@ namespace kmipcore {
     }
 
     using base_type::assign;
-    /** Like operator=(base_type &&): wipes the moved-from string. */
     secure_string &assign(base_type &&other) noexcept {
       return *this = std::move(other);
     }
@@ -215,11 +185,8 @@ namespace kmipcore {
       return *this = static_cast<base_type &&>(other);
     }
 
-    /**
-     * Swaps through moves that wipe what they leave behind; the inherited
-     * swap() may copy a short value through an unwiped temporary. Also takes
-     * the base_type& that the inherited mutators return, as the argument.
-     */
+    // The inherited swap() may copy a short value through a temporary that
+    // is not wiped; this one swaps through moves that wipe.
     void swap(base_type &other) noexcept {
       if (static_cast<base_type *>(this) != &other) {
         secure_string tmp(std::move(other));  // wipes other
@@ -237,14 +204,12 @@ namespace kmipcore {
     void wipe() noexcept { wipe(*this); }
 
   private:
-    // Empties the string and makes it use its inline buffer again:
-    // shrink_to_fit() of an empty string releases heap storage through
-    // secure_allocator, which zeroes it. shrink_to_fit() is only a request
-    // and is not noexcept in the standard; libstdc++, libc++ and MSVC honour
-    // it for an empty string without allocating. Then zeroes the buffer in
-    // use (the inline one, or the heap block if it was kept). Growing to the
-    // capacity first keeps the zeroing inside [data(), data() + size()], the
-    // only range data() gives access to; it does not reallocate.
+    // shrink_to_fit() frees the heap buffer of the empty string through
+    // secure_allocator, which zeroes it; then the buffer in use is zeroed.
+    // It does not allocate for an empty string in libstdc++, libc++ or
+    // MSVC, so it does not throw here.
+    // resize(capacity()) does not reallocate; it makes the whole buffer part
+    // of [data(), data() + size()], the range data() may be written in.
     static void wipe(base_type &s) noexcept {
       s.clear();
       s.shrink_to_fit();
@@ -309,7 +274,7 @@ namespace kmipcore {
 
 }  // namespace kmipcore
 
-/** Hashes a secure_string like the std::string_view of its value. */
+/** @brief Hashes a secure_string like the std::string_view of its value. */
 template<> struct std::hash<kmipcore::secure_string> {
   std::size_t operator()(const kmipcore::secure_string &s) const noexcept {
     return std::hash<std::string_view>{}(s);

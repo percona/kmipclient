@@ -202,9 +202,17 @@ namespace kmipcore {
     [[nodiscard]] int64_t toLong() const;
     /** @brief Converts value to Boolean representation. */
     [[nodiscard]] bool toBool() const;
-    /** @brief Converts value to Text String representation. */
+    /**
+     * @brief Converts value to Text String representation.
+     *
+     * The copy is not zeroed when freed; use stringView() for secrets.
+     */
     [[nodiscard]] std::string toString() const;
-    /** @brief Converts value to Byte String representation. */
+    /**
+     * @brief Converts value to Byte String representation.
+     *
+     * The copy is not zeroed when freed; use bytesView() for secrets.
+     */
     [[nodiscard]] std::vector<uint8_t> toBytes() const;
     /**
      * @brief Returns a view of a Text String value without copying it.
