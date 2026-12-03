@@ -231,10 +231,9 @@ namespace kmipclient {
     }
   }
 
-  // The message for a failed BIO_do_connect(). When the handshake failed
-  // because the server certificate was refused, the error queue says only
-  // "certificate verify failed"; the verify result says why, for example an
-  // untrusted chain or a host name that does not match.
+  // The message for a failed BIO_do_connect(). For a refused server
+  // certificate the error queue says only "certificate verify failed"; the
+  // verify result says why.
   static std::string connect_error(SSL *ssl) {
     std::string message = "BIO_do_connect failed: " + getOpenSslError();
     const long verify_result = SSL_get_verify_result(ssl);
