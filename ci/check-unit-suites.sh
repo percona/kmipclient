@@ -16,9 +16,9 @@ for suite in kmip_core_test kmip_parser_test kmip_serialization_buffer_test \
 done
 # Google Test suites need a test that passed: one whose tests were all
 # skipped does not count.
-for suite in IOUtilsTest NetClientTest NetClientOpenSSLTest LocatePagingTest \
-  TlsTestServerTest TlsPlaintextTest GetKeyFormatTest EncodingTest \
-  KeyReaderTest KeyWriterTest KeyGeneratorTest; do
+for suite in IOUtilsTest NetClientTest NetClientOpenSSLTest KmipFacadeTlsTest \
+  LocatePagingTest TlsTestServerTest TlsPlaintextTest GetKeyFormatTest \
+  EncodingTest KeyReaderTest KeyWriterTest KeyGeneratorTest; do
   if ! grep -qF "[       OK ] $suite." "$log"; then
     echo "::error::no test of unit suite $suite passed"
     status=1
