@@ -15,10 +15,11 @@
 #include <gtest/gtest.h>
 #include <openssl/ssl.h>
 
-#if !defined(_WIN32) && defined(SSL_OP_CLEANSE_PLAINTEXT)
+#ifdef SSL_OP_CLEANSE_PLAINTEXT
 
   #include "TlsTestServer.hpp"
   #include "kmipclient/KmipIOException.hpp"
+  #include "kmipcore/kmip_enums.hpp"
 
   #include <algorithm>
   #include <array>
@@ -210,11 +211,17 @@ TEST(TlsPlaintextTest, DecryptedResponseIsZeroed) {
       case Read::OverLimit: {
         kmipclient::IOUtils io(client);
         kmipcore::secure_bytes received;
+        int code = 0;
         g_scan_frees = true;
-        EXPECT_THROW(
-            io.do_exchange(request, received, 16), kmipclient::KmipIOException
-        );
+        try {
+          io.do_exchange(request, received, 16);
+        } catch (const kmipclient::KmipIOException &e) {
+          code = e.code().value();
+        }
         g_scan_frees = false;
+        EXPECT_EQ(code, kmipcore::KMIP_EXCEED_MAX_MESSAGE_SIZE);
+        // do_exchange() closed the client while the frees were scanned.
+        EXPECT_FALSE(client.is_connected());
         break;
       }
     }
@@ -229,12 +236,6 @@ TEST(TlsPlaintextTest, DecryptedResponseIsZeroed) {
     server.stop();
     EXPECT_EQ(server.error(), "");
   }
-}
-
-#elif defined(_WIN32)
-
-TEST(TlsPlaintextTest, NotOnWindows) {
-  GTEST_SKIP() << "uses POSIX sockets for the test server";
 }
 
 #else
