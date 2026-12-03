@@ -112,6 +112,9 @@ jobs:
       - name: Check formatting
         run: ci/check-format.sh
 
+      - name: Test the unit suite check
+        run: ci/test-check-unit-suites.sh
+
   docs:
     runs-on: ubuntu-24.04
     steps:
