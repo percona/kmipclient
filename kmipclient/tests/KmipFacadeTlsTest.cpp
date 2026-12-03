@@ -7,17 +7,13 @@
 
 // The Kmip facade verifies the server certificate unless the caller opts out.
 
+#include "TlsTestServer.hpp"
 #include "kmipclient/Kmip.hpp"
 #include "kmipcore/kmip_errors.hpp"
 
 #include <gtest/gtest.h>
-
-#ifndef _WIN32
-
-  #include "TlsTestServer.hpp"
-
-  #include <openssl/x509.h>
-  #include <string>
+#include <openssl/x509.h>
+#include <string>
 
 using kmipclient::Kmip;
 using kmipclient::test::TempDir;
@@ -106,11 +102,3 @@ TEST_F(KmipFacadeTlsTest, DefaultConnectsToVerifiedServer) {
     EXPECT_EQ(connect(server, server_cert, shared), "");
   }
 }
-
-#else
-
-TEST(KmipFacadeTlsTest, NotOnWindows) {
-  GTEST_SKIP() << "uses POSIX sockets for the test server";
-}
-
-#endif
