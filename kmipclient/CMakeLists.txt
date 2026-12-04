@@ -18,6 +18,7 @@ add_library(
   src/KmipClientPool.cpp
   include/kmipclient/NetClient.hpp
   src/NetClientOpenSSL.cpp
+  src/BioDeadline.hpp
   include/kmipclient/NetClientOpenSSL.hpp
   include/kmipclient/types.hpp
   src/IOUtils.cpp
@@ -125,6 +126,7 @@ if(BUILD_TESTS)
     kmipclient_test
     tests/IOUtilsTest.cpp
     tests/KmipFacadeTlsTest.cpp
+    tests/NetClientDeadlineTest.cpp
     tests/LocatePagingTest.cpp
     tests/TlsTestServerTest.cpp
     tests/GetKeyFormatTest.cpp

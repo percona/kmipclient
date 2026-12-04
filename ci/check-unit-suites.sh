@@ -6,19 +6,39 @@ set -euo pipefail
 
 log="${1:?usage: check-unit-suites.sh <LastTest.log>}"
 
+# One name per line, sorted, so that a PR adding a suite adds one line.
+programs=(
+  kmip_core_test
+  kmip_parser_test
+  kmip_secure_memory_test
+  kmip_serialization_buffer_test
+)
+# Google Test suites need a test that passed: one whose tests were all
+# skipped does not count.
+gtest_suites=(
+  EncodingTest
+  GetKeyFormatTest
+  IOUtilsTest
+  KeyGeneratorTest
+  KeyReaderTest
+  KeyWriterTest
+  KmipFacadeTlsTest
+  LocatePagingTest
+  NetClientDeadlineTest
+  NetClientOpenSSLTest
+  NetClientTest
+  TlsPlaintextTest
+  TlsTestServerTest
+)
+
 status=0
-for suite in kmip_core_test kmip_parser_test kmip_serialization_buffer_test \
-  kmip_secure_memory_test; do
+for suite in "${programs[@]}"; do
   if ! grep -q "$suite" "$log"; then
     echo "::error::unit suite $suite did not run"
     status=1
   fi
 done
-# Google Test suites need a test that passed: one whose tests were all
-# skipped does not count.
-for suite in IOUtilsTest NetClientTest NetClientOpenSSLTest KmipFacadeTlsTest \
-  LocatePagingTest TlsTestServerTest TlsPlaintextTest GetKeyFormatTest \
-  EncodingTest KeyReaderTest KeyWriterTest KeyGeneratorTest; do
+for suite in "${gtest_suites[@]}"; do
   if ! grep -qF "[       OK ] $suite." "$log"; then
     echo "::error::no test of unit suite $suite passed"
     status=1
