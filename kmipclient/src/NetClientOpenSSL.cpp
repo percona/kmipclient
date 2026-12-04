@@ -9,6 +9,7 @@
 
 #include "kmipclient/KmipIOException.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -155,6 +156,15 @@ namespace kmipclient {
     );
 
     if (host.empty()) {
+      // The context-level call passes no SSL and no host on purpose. For a
+      // connection, connect() has already refused an empty host; this keeps
+      // a requested host name check from being skipped silently.
+      if (ssl != nullptr && options.hostname_verification) {
+        throw KmipIOException(
+            kmipcore::KMIP_IO_FAILURE,
+            "TLS hostname verification requested, but no host name was given"
+        );
+      }
       return;
     }
 
@@ -439,7 +449,86 @@ namespace kmipclient {
     close();
   }
 
+  // The server host in the two forms connect() needs.
+  struct ServerHost {
+    // For the certificate check and SNI: a DNS name or an IP address.
+    std::string name;
+    // For BIO_set_conn_hostname(): the name, with an IPv6 address (and its
+    // zone ID) in brackets, so that OpenSSL does not read its last part as
+    // a port.
+    std::string address;
+  };
+
+  // Letters, digits, '-' and '.' (RFC 1123 host names), and '_', which some
+  // DNS names have. Not locale dependent, unlike std::isalnum().
+  static bool is_host_name(const std::string &name) {
+    return !name.empty() && std::all_of(name.begin(), name.end(), [](char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
+    });
+  }
+
+  // Hex digits, ':' and '.', which an IPv6 address ending in an IPv4 address
+  // has. a2i_IPADDRESS() reads that IPv4 part with sscanf(), so it alone
+  // would also take spaces and signs there (OpenSSL 1.1.1 and 3.0), and on
+  // 1.1.1 characters after it.
+  static bool has_only_ipv6_characters(const std::string &name) {
+    return std::all_of(name.begin(), name.end(), [](char c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+             (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+    });
+  }
+
+  // The host is a DNS name or an IP address; an IPv6 address may be in
+  // brackets, and may have a zone ID ("fe80::1%eth0"), which only the socket
+  // uses. Throws for anything else, before OpenSSL sees it: OpenSSL parses
+  // the host as "host:port", and connects to the local host when no host
+  // name is left (for "", ":5696", "[]" or "*") or when it cannot parse the
+  // host at all (for "a:b:c" or "["). A NUL byte would cut the name short.
+  // The port is a parameter of its own, so a host with a port is refused
+  // too, and so is a name with characters no host name has, such as a space
+  // or a '/'.
+  static ServerHost parse_server_host(const std::string &host) {
+    if (host.empty()) {
+      throw KmipIOException(
+          kmipcore::KMIP_IO_FAILURE, "KMIP server host name must not be empty"
+      );
+    }
+    // c_str() shows the host up to a NUL byte.
+    const std::string shown =
+        "KMIP server host '" + std::string(host.c_str()) + "'";
+    if (host.find('\0') != std::string::npos) {
+      throw KmipIOException(
+          kmipcore::KMIP_IO_FAILURE, shown + " contains a NUL byte"
+      );
+    }
+
+    const bool bracketed =
+        host.size() >= 2 && host.front() == '[' && host.back() == ']';
+    const std::string inner =
+        bracketed ? host.substr(1, host.size() - 2) : host;
+    const std::size_t percent = inner.find('%');
+    const bool has_zone = percent != std::string::npos;
+    const std::string name = inner.substr(0, percent);
+    // An IPv6 address has at least two colons; a2i_IPADDRESS() also takes
+    // ":" alone, as "::".
+    const bool ipv6 = std::count(name.begin(), name.end(), ':') >= 2 &&
+                      has_only_ipv6_characters(name) && is_ip_address(name) &&
+                      (!has_zone || is_host_name(inner.substr(percent + 1)));
+    const bool valid = ipv6 || (!bracketed && !has_zone && is_host_name(name));
+    if (!valid) {
+      throw KmipIOException(
+          kmipcore::KMIP_IO_FAILURE,
+          shown +
+              " is not a host name or an IP address (an IPv6 address may be "
+              "in brackets; the port is a separate parameter)"
+      );
+    }
+    return {name, ipv6 ? "[" + inner + "]" : name};
+  }
+
   bool NetClientOpenSSL::connect() {
+    const ServerHost server_host = parse_server_host(m_host);
     if (!m_isConnected) {
       bio_.reset();
       ctx_.reset();
@@ -521,10 +610,19 @@ namespace kmipclient {
       );
     }
 
-    configure_tls_verification(new_ctx.get(), ssl, m_host, m_tls_verification);
+    configure_tls_verification(
+        new_ctx.get(), ssl, server_host.name, m_tls_verification
+    );
 
     SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
-    BIO_set_conn_hostname(new_bio.get(), m_host.c_str());
+    if (BIO_set_conn_hostname(new_bio.get(), server_host.address.c_str()) !=
+        1) {
+      throw KmipIOException(
+          kmipcore::KMIP_IO_FAILURE,
+          "BIO_set_conn_hostname failed for '" + server_host.address +
+              "': " + getOpenSslError()
+      );
+    }
     BIO_set_conn_port(new_bio.get(), m_port.c_str());
 
     if (m_timeout_ms > 0) {
