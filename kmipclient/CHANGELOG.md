@@ -52,6 +52,36 @@ Unreleased
     is no std::formatter for it (format std::string_view(s) instead).
     RequestHeader::setPassword() accepts a view into the current password.
 
+    op_get_key, op_get_secret and op_get_attributes reject a Get or Get
+    Attributes response whose Unique Identifier is not a Text String or is
+    not exactly the requested id (KmipException, code KMIP_OBJECT_MISMATCH
+    for another id). A server that answers with another spelling of the id
+    (e.g. normalised case) now fails. New:
+    kmipcore::GetAttributesResponseBatchItem::getUniqueIdentifier().
+    Raw symmetric key material must match the Cryptographic Length stated
+    in the Key Block (checked by KeyParser::parseGetKeyResponse()) and in
+    the attributes (checked by op_get_key); for DES and 3DES, with or
+    without the parity bits. Empty key material, and in op_get_key a Raw
+    symmetric key with no stated length, are rejected. A key registered
+    elsewhere with a length that does not match its material can no longer
+    be fetched. New: kmipcore::KeyParser::checkSymmetricKeyMaterial().
+    op_get_key also rejects a symmetric key whose Key Block and attributes
+    name different Cryptographic Algorithms (KMIP_INVALID_ENCODING), and
+    skips a re-fetch in a preferred Key Format Type that returns another
+    type of object, keeping the key it got first.
+    KeyParser now also reads the KMIP 2.0 Attributes structure in a Key
+    Value (2.0 §3.2), so a length stated only there is found. When the Key
+    Block and its Key Value both state an algorithm or a length, the
+    algorithms must agree and the material must match each length. The
+    parity sizes are accepted only as one 8-byte DES component, or two or
+    three 3DES components, and only when the Key Block or its Key Value
+    states the algorithm. A Unique Identifier attribute in a Get
+    Attributes response must also be the requested id, and one in a Key
+    Value must be the Get response's (KMIP_OBJECT_MISMATCH; a value that
+    is not a Text String is KMIP_INVALID_ENCODING). A preferred-format
+    re-fetch that returns an object type kmipcore does not decode (e.g. an
+    Opaque Object) is skipped too.
+
 Oct, 2026 Version 0.4.0
 
     Key reading, writing and generation moved out of the Key classes into the
