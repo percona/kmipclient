@@ -190,8 +190,9 @@ namespace kmipclient {
      * @return Decoded secret object.
      * @throws kmipcore::KmipException on protocol or server-side failure;
      * KMIP_OBJECT_MISMATCH when a response, or a Unique Identifier
-     * attribute in it, is for another object (a Get Attributes response
-     * without a Unique Identifier is not checked).
+     * attribute in the Get Attributes response, is for another object (a
+     * Get Attributes response without a Unique Identifier is not checked).
+     * The attributes in the Secret Data's Key Value are not read.
      */
     [[nodiscard]] Secret
         op_get_secret(const std::string &id, bool all_attributes = false) const;
