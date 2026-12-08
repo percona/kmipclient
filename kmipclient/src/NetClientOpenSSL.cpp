@@ -379,10 +379,26 @@ namespace kmipclient {
 
   // Not a2i_IPADDRESS(): OpenSSL 1.1.1 and 3.0 read an embedded IPv4 part
   // with sscanf(), so they also take spaces, signs, leading zeros and
-  // octets above 255 there, and 1.1.1 characters after it.
+  // octets above 255 there, and 1.1.1 characters after it. inet_pton() of
+  // glibc refuses a leading zero in that part, but those of macOS and
+  // Windows read "010" as 10, so it is refused here on every platform.
   static bool is_ipv6_address(const std::string &name) {
     in6_addr addr{};
-    return inet_pton(AF_INET6, name.c_str(), &addr) == 1;
+    if (inet_pton(AF_INET6, name.c_str(), &addr) != 1) {
+      return false;
+    }
+    const std::size_t ipv4 = name.rfind(':') + 1;
+    if (name.find('.', ipv4) == std::string::npos) {
+      return true;
+    }
+    for (std::size_t octet = ipv4; octet < name.size();) {
+      const std::size_t end = std::min(name.find('.', octet), name.size());
+      if (end - octet > 1 && name[octet] == '0') {
+        return false;
+      }
+      octet = end + 1;
+    }
+    return true;
   }
 
   // The host is a DNS name or an IP address; an IPv6 address may be in
