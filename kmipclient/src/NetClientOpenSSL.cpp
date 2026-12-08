@@ -392,7 +392,10 @@ namespace kmipclient {
       return true;
     }
     for (std::size_t octet = ipv4; octet < name.size();) {
-      const std::size_t end = std::min(name.find('.', octet), name.size());
+      std::size_t end = name.find('.', octet);
+      if (end == std::string::npos) {
+        end = name.size();
+      }
       if (end - octet > 1 && name[octet] == '0') {
         return false;
       }
