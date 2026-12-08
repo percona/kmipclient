@@ -13,12 +13,23 @@
 #include <chrono>
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <optional>
 
 // Waiting on a non-blocking OpenSSL BIO against a deadline. Internal to
 // NetClientOpenSSL; in a header only so that the tests can call it with a
 // BIO double.
 namespace kmipclient::detail {
+
+  /**
+   * Sets SSL_MODE_AUTO_RETRY for a blocking socket (timeout_ms <= 0), so
+   * that one BIO_read() skips non-application records, and clears it
+   * otherwise. OpenSSL 1.1.1 and later set it by default; without it,
+   * SSL_read() returns after each non-application record (such as a
+   * NewSessionTicket or KeyUpdate), and io_with_deadline() checks the
+   * deadline between records.
+   */
+  void set_auto_retry(SSL *ssl, int timeout_ms);
 
   /**
    * Throws the KmipIOException of a passed deadline.

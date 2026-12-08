@@ -247,6 +247,14 @@ namespace kmipclient {
     );
   }
 
+  void detail::set_auto_retry(SSL *ssl, int timeout_ms) {
+    if (timeout_ms <= 0) {
+      SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+    } else {
+      SSL_clear_mode(ssl, SSL_MODE_AUTO_RETRY);
+    }
+  }
+
   void detail::wait_for_bio_retry(
       BIO *bio,
       NetClient::Clock::time_point deadline,
@@ -424,16 +432,7 @@ namespace kmipclient {
 
     configure_tls_verification(new_ctx.get(), ssl, m_host, m_tls_verification);
 
-    if (m_timeout_ms <= 0) {
-      // Blocking socket: let one BIO_read() skip non-application records.
-      SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
-    } else {
-      // OpenSSL 1.1.1 and later set this mode by default. Without it,
-      // SSL_read() returns after each non-application record (such as a
-      // NewSessionTicket or KeyUpdate), and the retry loop in send()/recv()
-      // checks the deadline between records.
-      SSL_clear_mode(ssl, SSL_MODE_AUTO_RETRY);
-    }
+    detail::set_auto_retry(ssl, m_timeout_ms);
     BIO_set_conn_hostname(new_bio.get(), m_host.c_str());
     BIO_set_conn_port(new_bio.get(), m_port.c_str());
 
