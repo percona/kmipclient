@@ -444,6 +444,42 @@ TEST(NetClientDeadlineTest, NoTimeoutWhenTimeoutIsNotPositive) {
   }
 }
 
+// SSL_MODE_AUTO_RETRY is cleared exactly when there is a timeout, whatever
+// the mode was before. The flood test below cannot show this reliably: the
+// client often drains the socket, and then returns between records even
+// with the mode set.
+TEST(NetClientDeadlineTest, AutoRetryOnlyWithoutTimeout) {
+  const struct {
+    int timeout_ms;
+    bool auto_retry;
+  } rows[] = {{-1, true}, {0, true}, {1, false}, {300, false}};
+  std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(
+      SSL_CTX_new(TLS_client_method()), SSL_CTX_free
+  );
+  ASSERT_TRUE(ctx);
+  for (const auto &row : rows) {
+    for (const bool before : {false, true}) {
+      SCOPED_TRACE(
+          "timeout_ms " + std::to_string(row.timeout_ms) + ", mode before " +
+          std::to_string(before)
+      );
+      std::unique_ptr<SSL, decltype(&SSL_free)> ssl(
+          SSL_new(ctx.get()), SSL_free
+      );
+      ASSERT_TRUE(ssl);
+      if (before) {
+        SSL_set_mode(ssl.get(), SSL_MODE_AUTO_RETRY);
+      } else {
+        SSL_clear_mode(ssl.get(), SSL_MODE_AUTO_RETRY);
+      }
+      kmipclient::detail::set_auto_retry(ssl.get(), row.timeout_ms);
+      EXPECT_EQ(
+          (SSL_get_mode(ssl.get()) & SSL_MODE_AUTO_RETRY) != 0, row.auto_retry
+      );
+    }
+  }
+}
+
 // TLS 1.3 control records the client must process but that carry no data:
 // one SSL_read() must not keep processing them past the deadline.
 TEST(NetClientDeadlineTest, FloodOfControlRecordsIsBounded) {
