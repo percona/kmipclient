@@ -119,8 +119,8 @@ Unreleased
       check failed on it, so it worked only without that check;
     - a name with a character other than letters, digits, '-', '.' and
       '_', such as "kms example" or "kms.example/keys", and an IPv6 address
-      with a character other than hex digits, ':' and '.', such as
-      "::ffff:127.0.0.1 ";
+      that inet_pton() refuses, such as "::ffff:127.0.0.1 " or
+      "::ffff:010.0.0.1";
     - through NetClientOpenSSL and KmipClientPool::Config, which take a
       std::string, a host with a NUL byte (Kmip takes a const char *).
     A bare IPv6 address such as "::1" now connects to that address; OpenSSL
