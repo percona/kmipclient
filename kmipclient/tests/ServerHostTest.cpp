@@ -106,6 +106,7 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
       {"[::ffff:127.0.0.1 ]", invalid("[::ffff:127.0.0.1 ]")},
       {"::ffff:127.0.0.1x", invalid("::ffff:127.0.0.1x")},
       {"::ffff:010.0.0.1", invalid("::ffff:010.0.0.1")},
+      {"::ffff:10.0.0.01", invalid("::ffff:10.0.0.01")},
       {"::ffff:4294967423.0.0.1", invalid("::ffff:4294967423.0.0.1")},
       {"::ffff:127.0.0.1a", invalid("::ffff:127.0.0.1a")},
       {"::ffff:127.0.0.1.5", invalid("::ffff:127.0.0.1.5")},
