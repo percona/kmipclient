@@ -327,6 +327,19 @@ TEST(NetClientDeadlineTest, SendWritesOneRecordPerCall) {
   EXPECT_LE(sent, 16384);
 }
 
+// An empty recv() or send() after a timed-out recv() returns 0 at once: the
+// retry flags left by the timed-out call are not waited on.
+TEST(NetClientDeadlineTest, EmptyIoAfterATimeoutReturnsAtOnce) {
+  Peer peer([](SSL *, const Gate &gate) { (void) gate.wait(10s); }, 300);
+  ASSERT_TRUE(peer.client.connect());
+  std::array<uint8_t, 1> byte{};
+  EXPECT_THROW((void) peer.client.recv(byte), KmipIOException);
+  const auto start = Clock::now();
+  EXPECT_EQ(peer.client.recv({}), 0);
+  EXPECT_EQ(peer.client.send({}), 0);
+  EXPECT_LT(Clock::now() - start, 100ms);
+}
+
 // A deadline that has already passed stops send() and recv() before they
 // transfer anything, also when the socket is writable or a byte is
 // buffered.
