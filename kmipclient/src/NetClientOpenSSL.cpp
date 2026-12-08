@@ -516,7 +516,8 @@ namespace kmipclient {
     if (!checkConnected()) {
       return -1;
     }
-    const int dlen = static_cast<int>(data.size());
+    const int dlen =
+        static_cast<int>(std::min<std::size_t>(data.size(), INT_MAX));
     return detail::io_with_deadline(
         bio_.get(), m_io_deadline, m_timeout_ms, "receive", [&] {
           return BIO_read(bio_.get(), data.data(), dlen);
