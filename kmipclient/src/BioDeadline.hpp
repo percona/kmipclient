@@ -57,8 +57,10 @@ namespace kmipclient::detail {
    * passed, even when the BIO could make progress at once. With
    * timeout_ms <= 0 the socket is blocking and io() runs once.
    *
-   * Clears the thread's OpenSSL error queue before each attempt, so that
-   * the caller can inspect the errors of a failed one.
+   * Clears the thread's OpenSSL error queue and the BIO's retry flags
+   * before each attempt, so that the caller can inspect the errors of a
+   * failed one, and an attempt that returns without setting the flags (an
+   * empty read or write) is not waited on.
    */
   template<typename Io>
   int io_with_deadline(
@@ -79,6 +81,7 @@ namespace kmipclient::detail {
         throw_deadline_passed(op, timeout_ms, io_deadline.has_value());
       }
       ERR_clear_error();
+      BIO_clear_retry_flags(bio);
       const int ret = io();
       // A retry that waits for neither reading nor writing is not expected
       // after the handshake; report it instead of polling until the
