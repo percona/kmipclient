@@ -121,6 +121,9 @@ Unreleased
       '_', such as "kms example" or "kms.example/keys", and an IPv6 address
       that inet_pton() refuses, such as "::ffff:127.0.0.1 ", or with a
       leading zero in its IPv4 part, such as "::ffff:010.0.0.1";
+    - an IPv4 address in any form other than four decimal octets, such as
+      "0177.0.0.1", which the socket read as 127.0.0.1 but the certificate
+      check as 177.0.0.1, "0x7f.0.0.1" or "127.1";
     - through NetClientOpenSSL and KmipClientPool::Config, which take a
       std::string, a host with a NUL byte (Kmip takes a const char *).
     A bare IPv6 address such as "::1" now connects to that address; OpenSSL
