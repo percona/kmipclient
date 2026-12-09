@@ -29,7 +29,10 @@
   #include <ws2tcpip.h>
 #else
   #include <arpa/inet.h>
+  #include <netdb.h>
+  #include <netinet/in.h>
   #include <poll.h>
+  #include <sys/socket.h>
 #endif
 
 namespace kmipclient {
@@ -377,31 +380,60 @@ namespace kmipclient {
     });
   }
 
+  // True when a dotted IPv4 address (from position start of name) has an
+  // octet with a leading zero, such as "010". inet_pton() of glibc refuses
+  // it, but those of macOS and Windows read it as decimal, and getaddrinfo()
+  // and OpenSSL 1.1.1 and 3.0 read such octets differently from each other.
+  static bool
+      has_leading_zero_octet(const std::string &name, std::size_t start) {
+    for (std::size_t octet = start; octet < name.size();) {
+      std::size_t end = name.find('.', octet);
+      if (end == std::string::npos) {
+        end = name.size();
+      }
+      if (end - octet > 1 && name[octet] == '0') {
+        return true;
+      }
+      octet = end + 1;
+    }
+    return false;
+  }
+
   // Not a2i_IPADDRESS(): OpenSSL 1.1.1 and 3.0 read an embedded IPv4 part
   // with sscanf(), so they also take spaces, signs, leading zeros and
-  // octets above 255 there, and 1.1.1 characters after it. inet_pton() of
-  // glibc refuses a leading zero in that part, but those of macOS and
-  // Windows read "010" as 10, so it is refused here on every platform.
+  // octets above 255 there, and 1.1.1 characters after it.
   static bool is_ipv6_address(const std::string &name) {
     in6_addr addr{};
     if (inet_pton(AF_INET6, name.c_str(), &addr) != 1) {
       return false;
     }
     const std::size_t ipv4 = name.rfind(':') + 1;
-    if (name.find('.', ipv4) == std::string::npos) {
-      return true;
+    return name.find('.', ipv4) == std::string::npos ||
+           !has_leading_zero_octet(name, ipv4);
+  }
+
+  // True when the socket layer reads name as an IPv4 address. getaddrinfo()
+  // also takes octal ("0177.0.0.1" is 127.0.0.1), hex ("0x7f.0.0.1") and
+  // short forms ("127.1"), which the certificate check reads differently
+  // or not as an address at all.
+  static bool is_numeric_ipv4(const std::string &name) {
+    BIO_sock_init();  // WSAStartup() on Windows, before getaddrinfo()
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_flags = AI_NUMERICHOST;
+    addrinfo *result = nullptr;
+    if (getaddrinfo(name.c_str(), nullptr, &hints, &result) != 0) {
+      return false;
     }
-    for (std::size_t octet = ipv4; octet < name.size();) {
-      std::size_t end = name.find('.', octet);
-      if (end == std::string::npos) {
-        end = name.size();
-      }
-      if (end - octet > 1 && name[octet] == '0') {
-        return false;
-      }
-      octet = end + 1;
-    }
+    freeaddrinfo(result);
     return true;
+  }
+
+  // Four decimal octets without leading zeros, such as "192.0.2.1".
+  static bool is_dotted_quad(const std::string &name) {
+    in_addr addr{};
+    return inet_pton(AF_INET, name.c_str(), &addr) == 1 &&
+           !has_leading_zero_octet(name, 0);
   }
 
   // The host is a DNS name or an IP address; an IPv6 address may be in
@@ -437,7 +469,10 @@ namespace kmipclient {
     const std::string name = inner.substr(0, percent);
     const bool ipv6 = is_ipv6_address(name) &&
                       (!has_zone || is_host_name(inner.substr(percent + 1)));
-    const bool valid = ipv6 || (!bracketed && !has_zone && is_host_name(name));
+    // An IPv4 address only as four decimal octets.
+    const bool valid =
+        ipv6 || (!bracketed && !has_zone && is_host_name(name) &&
+                 (!is_numeric_ipv4(name) || is_dotted_quad(name)));
     if (!valid) {
       throw KmipIOException(
           kmipcore::KMIP_IO_FAILURE,
