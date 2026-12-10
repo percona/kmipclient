@@ -93,17 +93,6 @@ namespace kmipclient {
     return oss.str();
   }
 
-  // a2i_IPADDRESS is a pure parser (accepts IPv4 dotted-quad and IPv6),
-  // so this works before Winsock is initialized on Windows.
-  static bool is_ip_address(const std::string &host) {
-    ASN1_OCTET_STRING *addr = a2i_IPADDRESS(host.c_str());
-    if (addr == nullptr) {
-      return false;
-    }
-    ASN1_OCTET_STRING_free(addr);
-    return true;
-  }
-
   // TLS_method() was introduced in OpenSSL 1.1.0.
   // Older builds (OpenSSL < 1.1.0) use the SSLv23_method() alias.
   static const SSL_METHOD *get_tls_client_method() {
@@ -130,6 +119,7 @@ namespace kmipclient {
       SSL_CTX *ctx,
       SSL *ssl,
       const std::string &host,
+      bool host_is_ip,
       const NetClient::TlsVerificationOptions &options
   ) {
     if (options.hostname_verification && !options.peer_verification) {
@@ -159,7 +149,6 @@ namespace kmipclient {
       return;
     }
 
-    const bool host_is_ip = is_ip_address(host);
     if (!host_is_ip) {
       if (SSL_set_tlsext_host_name(ssl, host.c_str()) != 1) {
         throw KmipIOException(
@@ -369,6 +358,9 @@ namespace kmipclient {
     // zone ID) in brackets, so that OpenSSL does not read its last part as
     // a port.
     std::string address;
+    // True for an IP address: the certificate is checked against an IP SAN
+    // and no SNI is sent.
+    bool is_ip;
   };
 
   // Letters, digits, '-' and '.' (RFC 1123 host names), and '_', which some
@@ -429,6 +421,14 @@ namespace kmipclient {
     return true;
   }
 
+  // Only digits and dots, such as "08.0.0.1". No DNS name is: a top-level
+  // domain is not all digits (RFC 3696, section 2).
+  static bool is_digits_and_dots(const std::string &name) {
+    return std::all_of(name.begin(), name.end(), [](char c) {
+      return (c >= '0' && c <= '9') || c == '.';
+    });
+  }
+
   // Four decimal octets without leading zeros, such as "192.0.2.1".
   static bool is_dotted_quad(const std::string &name) {
     in_addr addr{};
@@ -470,9 +470,11 @@ namespace kmipclient {
     const bool ipv6 = is_ipv6_address(name) &&
                       (!has_zone || is_host_name(inner.substr(percent + 1)));
     // An IPv4 address only as four decimal octets.
-    const bool valid =
-        ipv6 || (!bracketed && !has_zone && is_host_name(name) &&
-                 (!is_numeric_ipv4(name) || is_dotted_quad(name)));
+    const bool ipv4 = is_dotted_quad(name);
+    const bool looks_like_ipv4 =
+        is_numeric_ipv4(name) || is_digits_and_dots(name);
+    const bool valid = ipv6 || (!bracketed && !has_zone && is_host_name(name) &&
+                                (ipv4 || !looks_like_ipv4));
     if (!valid) {
       throw KmipIOException(
           kmipcore::KMIP_IO_FAILURE,
@@ -481,7 +483,7 @@ namespace kmipclient {
               "in brackets; the port is a separate parameter)"
       );
     }
-    return {name, ipv6 ? "[" + inner + "]" : name};
+    return {name, ipv6 ? "[" + inner + "]" : name, ipv6 || ipv4};
   }
 
   bool NetClientOpenSSL::connect() {
@@ -509,7 +511,7 @@ namespace kmipclient {
 #endif
 
     configure_tls_verification(
-        new_ctx.get(), nullptr, std::string{}, m_tls_verification
+        new_ctx.get(), nullptr, std::string{}, false, m_tls_verification
     );
 
     if (SSL_CTX_use_certificate_file(
@@ -568,7 +570,11 @@ namespace kmipclient {
     }
 
     configure_tls_verification(
-        new_ctx.get(), ssl, server_host.name, m_tls_verification
+        new_ctx.get(),
+        ssl,
+        server_host.name,
+        server_host.is_ip,
+        m_tls_verification
     );
 
     detail::set_auto_retry(ssl, m_timeout_ms);
