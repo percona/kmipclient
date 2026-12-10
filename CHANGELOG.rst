@@ -4,6 +4,18 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* kmippp::context takes two more parameters, verify_peer (default true)
+  and verify_hostname (default false). With verify_peer, the TLS handshake
+  checks that the server certificate chains to ca_cert_fn; before, any
+  server certificate was accepted. Callers that relied on that pass false.
+  verify_hostname also checks the certificate against server_address (DNS
+  name or IP address) and requires verify_peer; without it, any
+  certificate from the CA is accepted (kmipclient checks the name by
+  default). SNI is sent for DNS names, without a final dot. A failed
+  handshake reports the certificate verification error.
+* kmippp::context accepts an IPv6 server_address in brackets ("[::1]"),
+  and refuses one that is neither a host name nor an IP address, such as
+  "127.1" or "host:5696" (the port is a parameter of its own).
 * kmip_bio_revoke() and kmip_bio_get_secret() clear the context's buffer
   before kmip_destroy() on their error paths, so that kmip_destroy() no
   longer writes to the freed encoding buffer, e.g. when the response

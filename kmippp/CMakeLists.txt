@@ -22,6 +22,9 @@ add_library(
   )
 
 target_link_libraries(kmippp kmip)
+if(WIN32)
+  target_link_libraries(kmippp ws2_32)  # inet_pton(), getaddrinfo()
+endif()
 set_property(TARGET kmippp PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(
