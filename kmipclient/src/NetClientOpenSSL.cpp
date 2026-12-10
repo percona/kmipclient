@@ -56,6 +56,10 @@ namespace kmipclient {
         return;
       }
       const int saved_errno = errno;
+      // sigtimedwait() is a cancellation point; a cancellation acted on in
+      // this destructor, which is noexcept, would end the process.
+      int old_cancel_state = 0;
+      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
       const timespec no_wait{};
       for (;;) {
         const int sig = sigtimedwait(&sigpipe_set(), nullptr, &no_wait);
@@ -64,6 +68,7 @@ namespace kmipclient {
         }
       }
       pthread_sigmask(SIG_UNBLOCK, &sigpipe_set(), nullptr);
+      pthread_setcancelstate(old_cancel_state, nullptr);
       errno = saved_errno;
     }
     BlockSigpipe(const BlockSigpipe &) = delete;
