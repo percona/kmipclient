@@ -2487,6 +2487,7 @@ kmip_bio_revoke (BIO *bio, char *id, int id_size, char *message, int message_siz
       encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
       if (encoding == NULL)
         {
+          kmip_set_buffer (&ctx, NULL, 0);
           kmip_destroy (&ctx);
           return (KMIP_MEMORY_ALLOC_FAILED);
         }
@@ -2516,6 +2517,7 @@ kmip_bio_revoke (BIO *bio, char *id, int id_size, char *message, int message_siz
 
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
+  kmip_set_buffer (&ctx, NULL, 0);
 
   /* Read the response message. Dynamically resize the encoding buffer  */
   /* to align with the message size advertised by the message encoding. */
@@ -2603,6 +2605,7 @@ kmip_bio_revoke (BIO *bio, char *id, int id_size, char *message, int message_siz
       encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
       if (encoding == NULL)
         {
+          kmip_set_buffer (&ctx, NULL, 0);
           kmip_destroy (&ctx);
           return (KMIP_MEMORY_ALLOC_FAILED);
         }
@@ -2613,9 +2616,7 @@ kmip_bio_revoke (BIO *bio, char *id, int id_size, char *message, int message_siz
   if (decode_result != KMIP_OK)
     {
       kmip_free_response_message (&ctx, &resp_m);
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_destroy (&ctx);
+      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
       return (decode_result);
     }
 
@@ -2958,6 +2959,7 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
       encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
       if (encoding == NULL)
         {
+          kmip_set_buffer (&ctx, NULL, 0);
           kmip_destroy (&ctx);
           return (KMIP_MEMORY_ALLOC_FAILED);
         }
@@ -2968,23 +2970,20 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
 
   if (encode_result != KMIP_OK)
     {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_destroy (&ctx);
+      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
       return (encode_result);
     }
 
   int sent = BIO_write (bio, ctx.buffer, ctx.index - ctx.buffer);
   if (sent != ctx.index - ctx.buffer)
     {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_destroy (&ctx);
+      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
       return (KMIP_IO_FAILURE);
     }
 
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
+  kmip_set_buffer (&ctx, NULL, 0);
 
   /* Read the response message. Dynamically resize the encoding buffer  */
   /* to align with the message size advertised by the message encoding. */
@@ -3003,9 +3002,7 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
   int recv = BIO_read (bio, encoding, buffer_total_size);
   if ((size_t)recv != buffer_total_size)
     {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_destroy (&ctx);
+      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
       return (KMIP_IO_FAILURE);
     }
 
@@ -3017,9 +3014,7 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
   kmip_rewind (&ctx);
   if (length > ctx.max_message_size)
     {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_destroy (&ctx);
+      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
       return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
     }
 
@@ -3037,9 +3032,7 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
   recv = BIO_read (bio, encoding + 8, length);
   if (recv != length)
     {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_destroy (&ctx);
+      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
       return (KMIP_IO_FAILURE);
     }
 
@@ -3051,9 +3044,7 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
   if (decode_result != KMIP_OK)
     {
       kmip_free_response_message (&ctx, &resp_m);
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_destroy (&ctx);
+      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
       return (decode_result);
     }
 
