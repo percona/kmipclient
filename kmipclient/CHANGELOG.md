@@ -123,7 +123,9 @@ Unreleased
       leading zero in its IPv4 part, such as "::ffff:010.0.0.1";
     - an IPv4 address in any form other than four decimal octets, such as
       "0177.0.0.1", which the socket read as 127.0.0.1 but the certificate
-      check as 177.0.0.1, "0x7f.0.0.1" or "127.1";
+      check as 177.0.0.1, "0x7f.0.0.1" or "127.1", and other names of only
+      digits and dots, such as "08.0.0.1", which the certificate check read
+      as 8.0.0.1;
     - through NetClientOpenSSL and KmipClientPool::Config, which take a
       std::string, a host with a NUL byte (Kmip takes a const char *).
     A bare IPv6 address such as "::1" now connects to that address; OpenSSL
@@ -131,7 +133,10 @@ Unreleased
     the host name check against an IP:::1 certificate; the brackets used to
     be part of the name that was checked. An IPv6 address may have a zone
     ID, such as "[fe80::1%eth0]"; the certificate is checked against the
-    address without it.
+    address without it. The certificate is checked against an IP address,
+    without SNI, only for an IPv6 address or four decimal octets; with
+    OpenSSL 1.1.1 a DNS name such as "10.0.0.1.example" was checked as
+    the IP address 10.0.0.1.
 
 Oct, 2026 Version 0.4.0
 

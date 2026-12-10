@@ -113,6 +113,12 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
       {"10.0.0.010", invalid("10.0.0.010")},
       {"0x7f.0.0.1", invalid("0x7f.0.0.1")},
       {"127.1", invalid("127.1")},
+      // getaddrinfo() refuses these, but the certificate check read them as
+      // IPv4 addresses; no DNS name is only digits and dots.
+      {"08.0.0.1", invalid("08.0.0.1")},
+      {"10.0.0.08", invalid("10.0.0.08")},
+      {"4294967423.0.0.1", invalid("4294967423.0.0.1")},
+      {"10.0.0.1.5", invalid("10.0.0.1.5")},
       {"::ffff:4294967423.0.0.1", invalid("::ffff:4294967423.0.0.1")},
       {"::ffff:127.0.0.1a", invalid("::ffff:127.0.0.1a")},
       {"::ffff:127.0.0.1.5", invalid("::ffff:127.0.0.1.5")},
@@ -137,14 +143,22 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
     }
   }
 
-  // Control: an IPv6 address that ends in an IPv4 address passes the host
-  // check and fails only at the missing certificate files.
-  expect_refused("::ffff:127.0.0.1", "Loading client certificate failed", [] {
-    NetClientOpenSSL client(
-        "::ffff:127.0.0.1", "1", "no-cert.pem", "no-key.pem", "no-ca.pem", 2000
-    );
-    client.connect();
-  });
+  // Controls: these hosts pass the host check and fail only at the missing
+  // certificate files.
+  for (const char *host :
+       {"::ffff:127.0.0.1",
+        "kms.example",
+        "localhost",
+        "kms_1.example",
+        "10.0.0.1.example",
+        "0xserver"}) {
+    expect_refused(host, "Loading client certificate failed", [&] {
+      NetClientOpenSSL client(
+          host, "1", "no-cert.pem", "no-key.pem", "no-ca.pem", 2000
+      );
+      client.connect();
+    });
+  }
 
   expect_refused("Kmip", empty, [] {
     kmipclient::Kmip kmip(
