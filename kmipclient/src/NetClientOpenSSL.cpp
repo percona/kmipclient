@@ -29,13 +29,66 @@
   #include <ws2tcpip.h>
 #else
   #include <arpa/inet.h>
+  #include <csignal>
   #include <netdb.h>
   #include <netinet/in.h>
   #include <poll.h>
+  #include <pthread.h>
   #include <sys/socket.h>
 #endif
 
 namespace kmipclient {
+
+#if !defined(_WIN32) && !defined(SO_NOSIGPIPE)
+  // Blocks SIGPIPE in this thread while it exists, unless it is blocked
+  // already. Linux raises SIGPIPE in the thread whose write() fails with
+  // EPIPE; blocked, the write only fails. A SIGPIPE raised meanwhile is
+  // discarded.
+  class BlockSigpipe {
+  public:
+    BlockSigpipe() {
+      sigset_t old_mask;
+      blocked_ = pthread_sigmask(SIG_BLOCK, &sigpipe_set(), &old_mask) == 0 &&
+                 sigismember(&old_mask, SIGPIPE) == 0;
+    }
+    ~BlockSigpipe() {
+      if (!blocked_) {
+        return;
+      }
+      const int saved_errno = errno;
+      const timespec no_wait{};
+      for (;;) {
+        const int sig = sigtimedwait(&sigpipe_set(), nullptr, &no_wait);
+        if (sig != SIGPIPE && !(sig == -1 && errno == EINTR)) {
+          break;
+        }
+      }
+      pthread_sigmask(SIG_UNBLOCK, &sigpipe_set(), nullptr);
+      errno = saved_errno;
+    }
+    BlockSigpipe(const BlockSigpipe &) = delete;
+    BlockSigpipe &operator=(const BlockSigpipe &) = delete;
+
+  private:
+    static const sigset_t &sigpipe_set() {
+      static const sigset_t set = [] {
+        sigset_t s;
+        sigemptyset(&s);
+        sigaddset(&s, SIGPIPE);
+        return s;
+      }();
+      return set;
+    }
+
+    bool blocked_ = false;
+  };
+#else
+  // Windows has no SIGPIPE; elsewhere connect() sets SO_NOSIGPIPE.
+  class BlockSigpipe {
+  public:
+    BlockSigpipe() {}
+  };
+#endif
 
   // Replaces get_openssl_error using Queue
   static std::string getOpenSslError() {
@@ -487,6 +540,7 @@ namespace kmipclient {
   }
 
   bool NetClientOpenSSL::connect() {
+    const BlockSigpipe block_sigpipe;
     const ServerHost server_host = parse_server_host(m_host);
     if (!m_isConnected) {
       bio_.reset();
@@ -588,46 +642,57 @@ namespace kmipclient {
     }
     BIO_set_conn_port(new_bio.get(), m_port.c_str());
 
+    std::optional<NetClient::Clock::time_point> deadline;
     if (m_timeout_ms > 0) {
       if (BIO_set_nbio(new_bio.get(), 1) != 1) {
         throw KmipIOException(
             kmipcore::KMIP_IO_FAILURE, "BIO_set_nbio(1) failed before connect"
         );
       }
-
-      const auto deadline =
+      deadline =
           NetClient::Clock::now() + std::chrono::milliseconds(m_timeout_ms);
-      // As in io_with_deadline(): the deadline is checked before every
-      // attempt, so no attempt starts after it, even when the wait before
-      // it ended late.
+      // The socket stays non-blocking: send() and recv() wait with poll()
+      // against a deadline, as the handshake does. A socket timeout
+      // (SO_RCVTIMEO) would restart with every byte the peer sends.
+    }
+    // Runs BIO_do_connect() on bio until it completes. As in
+    // io_with_deadline(): the deadline is checked before every attempt, so
+    // no attempt starts after it, even when the wait before it ended late.
+    const auto do_connect = [&](BIO *bio) {
       for (;;) {
-        if (NetClient::Clock::now() >= deadline) {
+        if (deadline && NetClient::Clock::now() >= *deadline) {
           detail::throw_deadline_passed(
               "connect/handshake", m_timeout_ms, false
           );
         }
         ERR_clear_error();
-        const int connect_ret = BIO_do_connect(new_bio.get());
-        if (connect_ret == 1) {
-          break;
+        if (BIO_do_connect(bio) == 1) {
+          return;
         }
-
-        if (!BIO_should_retry(new_bio.get())) {
+        if (!deadline || !BIO_should_retry(bio)) {
           throw KmipIOException(kmipcore::KMIP_IO_FAILURE, connect_error(ssl));
         }
-
         detail::wait_for_bio_retry(
-            new_bio.get(), deadline, "connect/handshake", m_timeout_ms
+            bio, *deadline, "connect/handshake", m_timeout_ms
         );
       }
-      // The socket stays non-blocking: send() and recv() wait with poll()
-      // against a deadline, as the handshake above does. A socket timeout
-      // (SO_RCVTIMEO) would restart with every byte the peer sends.
-    } else {
-      if (BIO_do_connect(new_bio.get()) != 1) {
-        throw KmipIOException(kmipcore::KMIP_IO_FAILURE, connect_error(ssl));
-      }
+    };
+    // The TCP connection first, then the handshake, so that SO_NOSIGPIPE
+    // is set before the handshake writes. (macOS raises SIGPIPE in the
+    // process, not in the writing thread, so BlockSigpipe would not do.)
+    BIO *const socket_bio = BIO_next(new_bio.get());
+    do_connect(socket_bio);
+#ifdef SO_NOSIGPIPE
+    int fd = -1;
+    const int on = 1;
+    if (BIO_get_fd(socket_bio, &fd) < 0 || fd < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) != 0) {
+      throw KmipIOException(
+          kmipcore::KMIP_IO_FAILURE, "Setting SO_NOSIGPIPE failed"
+      );
     }
+#endif
+    do_connect(new_bio.get());
 
     ensure_tls_peer_verified(ssl, m_tls_verification);
 
@@ -639,6 +704,7 @@ namespace kmipclient {
   }
 
   void NetClientOpenSSL::close() {
+    const BlockSigpipe block_sigpipe;  // freeing the BIO sends close_notify
     m_isConnected = false;
     bio_.reset();
     ctx_.reset();
@@ -656,6 +722,7 @@ namespace kmipclient {
     const int dlen = static_cast<int>(
         std::min<std::size_t>(data.size(), SSL3_RT_MAX_PLAIN_LENGTH)
     );
+    const BlockSigpipe block_sigpipe;
     return detail::io_with_deadline(
         bio_.get(), m_io_deadline, m_timeout_ms, "send", [&] {
           return BIO_write(bio_.get(), data.data(), dlen);
@@ -669,6 +736,7 @@ namespace kmipclient {
     }
     const int dlen =
         static_cast<int>(std::min<std::size_t>(data.size(), INT_MAX));
+    const BlockSigpipe block_sigpipe;  // OpenSSL may write while reading
     return detail::io_with_deadline(
         bio_.get(), m_io_deadline, m_timeout_ms, "receive", [&] {
           return BIO_read(bio_.get(), data.data(), dlen);
