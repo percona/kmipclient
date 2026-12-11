@@ -101,8 +101,25 @@ namespace {
     }
 
     std::size_t requests = 0;
+    // The Name Types of each request.
+    std::vector<std::vector<int32_t>> name_types;
 
   private:
+    static void collect_name_types(
+        const std::shared_ptr<kmipcore::Element> &element,
+        std::vector<int32_t> &out
+    ) {
+      if (element->tag == kmipcore::tag::KMIP_TAG_NAME_TYPE) {
+        out.push_back(element->toEnum());
+      }
+      if (const auto *structure = element->asStructure();
+          structure != nullptr) {
+        for (const auto &child : structure->items) {
+          collect_name_types(child, out);
+        }
+      }
+    }
+
     void respond() {
       ++requests;
       std::size_t offset = 0;
@@ -111,6 +128,7 @@ namespace {
       );
       const auto &item = request.getBatchItems().at(0);
       const auto payload_in = item.getRequestPayload();
+      collect_name_types(payload_in, name_types.emplace_back());
       const auto offset_items =
           payload_in->getChild(kmipcore::tag::KMIP_TAG_OFFSET_ITEMS);
       const auto maximum_items =
@@ -559,14 +577,27 @@ TEST(LocatePagingTest, FallbackStartsAboveIdsAlreadyKnown) {
   EXPECT_EQ(server.requests, 5u);
 }
 
+// Every request, the single-page fallback's too, sends the Name Type.
 TEST(LocatePagingTest, NameSearchUsesTheSamePaging) {
   const ServerBehavior behavior{.object_count = 300, .honor_offset = false};
-  FakeLocateServer server(behavior);
-  KmipClient client(server);
+  const auto uri = static_cast<int32_t>(kmipcore::name_type::KMIP_NAME_URI);
+  for (const auto version :
+       {kmipcore::KMIP_VERSION_1_4, kmipcore::KMIP_VERSION_2_0}) {
+    SCOPED_TRACE("KMIP " + std::to_string(version.getMajor()));
+    FakeLocateServer server(behavior);
+    KmipClient client(server, {}, version);
 
-  const auto ids =
-      client.op_locate_by_name("name", object_type::KMIP_OBJTYPE_SYMMETRIC_KEY);
-  EXPECT_EQ(ids.size(), behavior.object_count);
-  EXPECT_EQ(sorted(ids), expected_ids(behavior));
-  EXPECT_EQ(server.requests, 3u);
+    const auto ids = client.op_locate_by_name(
+        "name",
+        object_type::KMIP_OBJTYPE_SYMMETRIC_KEY,
+        kmipcore::name_type::KMIP_NAME_URI
+    );
+    EXPECT_EQ(ids.size(), behavior.object_count);
+    EXPECT_EQ(sorted(ids), expected_ids(behavior));
+    EXPECT_EQ(server.requests, 3u);
+    EXPECT_EQ(
+        server.name_types,
+        std::vector<std::vector<int32_t>>(3, std::vector<int32_t>{uri})
+    );
+  }
 }
