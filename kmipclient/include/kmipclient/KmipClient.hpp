@@ -465,8 +465,7 @@ namespace kmipclient {
         const std::string &filter,
         object_type o_type,
         std::size_t max_ids,
-        kmipcore::name_type name_kind =
-            kmipcore::name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
+        kmipcore::name_type name_kind
     ) const;
 
     void probe_all(
@@ -481,8 +480,7 @@ namespace kmipclient {
         std::size_t page_size,
         std::optional<std::size_t> *located_items,
         std::size_t max_response_size,
-        kmipcore::name_type name_kind =
-            kmipcore::name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
+        kmipcore::name_type name_kind
     ) const;
 
     [[nodiscard]] std::unique_ptr<Key> key_from_get_response(

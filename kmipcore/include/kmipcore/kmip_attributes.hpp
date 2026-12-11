@@ -107,7 +107,7 @@ namespace kmipcore {
     Attributes &set_state(state st) noexcept;
     /** @brief Sets the Name Type of the current "Name" attribute; does
      * nothing when no string "Name" is set. */
-    Attributes &set_name_type(kmipcore::name_type type) noexcept;
+    Attributes &set_name_type(kmipcore::name_type type);
 
     // -------------------------------------------------------------------------
     // Generic / user-defined attribute setters
