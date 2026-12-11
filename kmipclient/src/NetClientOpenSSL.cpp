@@ -375,8 +375,9 @@ namespace kmipclient {
   // An IPv6 zone ID: an interface index or name, whose form depends on the
   // system (RFC 4007, section 11). Refuses only what cannot be part of one:
   // a '/', a ']' that would end the brackets, a ':' that would start a port
-  // (Linux interface names have neither '/' nor ':'), a space or a control
-  // character.
+  // (Linux interface names have neither '/' nor ':'), an ASCII space or an
+  // ASCII control character. Bytes above 0x7f are accepted, as in UTF-8
+  // interface names.
   static bool is_zone_id(const std::string &zone) {
     return !zone.empty() &&
            std::none_of(zone.begin(), zone.end(), [](unsigned char c) {
