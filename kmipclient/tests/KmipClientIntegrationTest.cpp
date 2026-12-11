@@ -1412,6 +1412,81 @@ TEST_F(KmipClientIntegrationTest, RegisterKeyAndGetAttributes) {
   }
 }
 
+// Register keeps the Name Type it is given, Get and Get Attributes return it
+// with its Name Value, and Locate finds the object by the whole Name
+// (KMIP 1.4 §3.2, §4.9; 2.0 §4.32, §6.1.27).
+TEST_F(KmipClientIntegrationTest, RegisterGetAndLocateKeepNameType) {
+  auto kmip = createKmipClient();
+  auto &client = kmip->client();
+  const std::string suffix = std::to_string(std::time(nullptr));
+  const std::vector<unsigned char> key_value(32, 0x5A);
+  const std::vector<unsigned char> secret_value = {
+      's', 'e', 'c', 'r', 'e', 't'
+  };
+  for (const name_type type :
+       {name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING,
+        name_type::KMIP_NAME_URI}) {
+    const std::string type_name =
+        type == name_type::KMIP_NAME_URI ? "uri" : "text";
+    // A URI name has a scheme, for servers that check it.
+    const std::string scheme =
+        type == name_type::KMIP_NAME_URI ? "urn:percona:" : "";
+    SCOPED_TRACE(type_name);
+    try {
+      const std::string key_name = scheme + TESTING_NAME_PREFIX +
+                                   "NameType_key_" + type_name + "_" + suffix;
+      const std::string key_id = client.op_register_key(
+          key_name, TEST_GROUP, kmipclient_test::aes_key(key_value), type
+      );
+      trackKeyForCleanup(key_id);
+      const std::string secret_name = scheme + TESTING_NAME_PREFIX +
+                                      "NameType_secret_" + type_name + "_" +
+                                      suffix;
+      const std::string secret_id = client.op_register_secret(
+          secret_name,
+          TEST_GROUP,
+          Secret(secret_value, secret_data_type::KMIP_SECDATA_PASSWORD),
+          type
+      );
+      trackKeyForCleanup(secret_id);
+
+      const auto attrs =
+          client.op_get_attributes(key_id, {KMIP_ATTR_NAME_NAME});
+      if (type == name_type::KMIP_NAME_URI &&
+          attrs.name_type() == name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING &&
+          client.op_query().vendor_name.find("PyKMIP") != std::string::npos) {
+        // PyKMIP stores every Name as Uninterpreted Text String; any other
+        // server that drops the type fails below.
+        GTEST_SKIP() << "PyKMIP does not keep the Name Type";
+      }
+      EXPECT_EQ(attrs.get(KMIP_ATTR_NAME_NAME), key_name);
+      EXPECT_EQ(attrs.name_type(), type);
+
+      const auto key = client.op_get_key(key_id, true);
+      EXPECT_EQ(key->attributes().get(KMIP_ATTR_NAME_NAME), key_name);
+      EXPECT_EQ(key->attributes().name_type(), type);
+      for (const bool all_attributes : {false, true}) {
+        const auto secret = client.op_get_secret(secret_id, all_attributes);
+        EXPECT_EQ(secret.attributes().get(KMIP_ATTR_NAME_NAME), secret_name);
+        EXPECT_EQ(secret.attributes().name_type(), type);
+      }
+
+      const auto keys = client.op_locate_by_name(
+          key_name, object_type::KMIP_OBJTYPE_SYMMETRIC_KEY, type
+      );
+      EXPECT_NE(std::find(keys.begin(), keys.end(), key_id), keys.end());
+      const auto secrets = client.op_locate_by_name(
+          secret_name, object_type::KMIP_OBJTYPE_SECRET_DATA, type
+      );
+      EXPECT_NE(
+          std::find(secrets.begin(), secrets.end(), secret_id), secrets.end()
+      );
+    } catch (kmipcore::KmipException &e) {
+      FAIL() << "RegisterGetAndLocateKeepNameType failed: " << e.what();
+    }
+  }
+}
+
 // Main function
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);

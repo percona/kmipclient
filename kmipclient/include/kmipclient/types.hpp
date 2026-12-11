@@ -22,6 +22,8 @@ namespace kmipclient {
   using kmipcore::KeyType;
   /** @brief Alias for KMIP object type enum. */
   using kmipcore::object_type;
+  /** @brief KMIP Name Type of a Name attribute. */
+  using kmipcore::name_type;
   /** @brief Alias for KMIP secret data type enum. */
   using kmipcore::secret_data_type;
   /** @brief Alias for KMIP revocation reason enum. */

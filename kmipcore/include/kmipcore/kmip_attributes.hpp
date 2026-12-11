@@ -79,6 +79,16 @@ namespace kmipcore {
      * absent. */
     [[nodiscard]] state object_state() const noexcept;
 
+    /**
+     * @brief Returns the Name Type of the Name attribute whose Name Value
+     * get("Name") returns, or std::nullopt when it is not known.
+     *
+     * With several Name attributes, both are those of the last one parsed.
+     * Setting or removing "Name" clears it; set_name_type() sets it.
+     * as_string_map() does not include it.
+     */
+    [[nodiscard]] std::optional<kmipcore::name_type> name_type() const noexcept;
+
     // -------------------------------------------------------------------------
     // Well-known typed setters — fluent, return *this
     // -------------------------------------------------------------------------
@@ -95,6 +105,9 @@ namespace kmipcore {
     Attributes &set_usage_mask(cryptographic_usage_mask mask) noexcept;
     /** @brief Sets the object lifecycle state. */
     Attributes &set_state(state st) noexcept;
+    /** @brief Sets the Name Type of the current "Name" attribute; does
+     * nothing when no string "Name" is set. */
+    Attributes &set_name_type(kmipcore::name_type type);
 
     // -------------------------------------------------------------------------
     // Generic / user-defined attribute setters
@@ -191,6 +204,7 @@ namespace kmipcore {
     std::optional<int32_t> crypto_length_;
     std::optional<cryptographic_usage_mask> usage_mask_;
     std::optional<state> state_;
+    std::optional<kmipcore::name_type> name_type_;
     GenericMap generic_;
   };
 

@@ -521,14 +521,14 @@ All operations are methods of `KmipClient`.  They throw `kmipcore::KmipException
 | Method | Description |
 |---|---|
 | `op_create_aes_key(name, group)` | Server-side AES-256 key generation (KMIP CREATE) |
-| `op_register_key(name, group, key)` | Register an existing key (KMIP REGISTER) |
-| `op_register_secret(name, group, secret)` | Register a secret / password |
+| `op_register_key(name, group, key [, name_type])` | Register an existing key (KMIP REGISTER) |
+| `op_register_secret(name, group, secret [, name_type])` | Register a secret / password |
 | `op_get_key(id [, all_attributes])` | Retrieve key object (`std::unique_ptr<Key>`) with optional attributes |
 | `op_get_secret(id [, all_attributes])` | Retrieve a secret / password |
 | `op_activate(id)` | Activate an entity (pre-active → active) |
 | `op_revoke(id, reason, message, time)` | Revoke/deactivate an entity |
 | `op_destroy(id)` | Destroy an entity (must be revoked first) |
-| `op_locate_by_name(name, object_type)` | Find entity IDs by name |
+| `op_locate_by_name(name, object_type [, name_type])` | Find entity IDs by name |
 | `op_locate_by_group(group, object_type [, max_ids])` | Find entity IDs by group |
 | `op_all(object_type [, max_ids])` | Retrieve all entity IDs of a given type |
 | `op_discover_versions()` | Discover KMIP protocol versions advertised by the server |
@@ -545,6 +545,9 @@ All operations are methods of `KmipClient`.  They throw `kmipcore::KmipException
 - Some servers omit `Operation` and/or `Unique Batch Item ID` in responses.
   The parser tolerates this and uses request-derived hints for correlation and
   error formatting.
+- PyKMIP stores every `Name` as Uninterpreted Text String, whatever Name Type
+  was registered: Get returns that type, and `op_locate_by_name()` finds the
+  object only with the default `name_type`.
 
 ---
 

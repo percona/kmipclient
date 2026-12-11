@@ -28,6 +28,10 @@ namespace kmipclient {
 
   namespace {
 
+    // The name_kind of a search by group, which sends no Name.
+    constexpr auto GROUP_SEARCH =
+        kmipcore::name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING;
+
     // An identifier, shortened and made printable for an error message.
     std::string quoted_id(const std::string &id) {
       constexpr std::size_t max_shown = 64;
@@ -378,7 +382,10 @@ namespace kmipclient {
   }
 
   std::string KmipClient::op_register_key(
-      const std::string &name, const std::string &group, const Key &k
+      const std::string &name,
+      const std::string &group,
+      const Key &k,
+      name_type type
   ) const {
     auto request = make_request_message();
     const auto batch_item_id = request.add_batch_item(
@@ -386,7 +393,8 @@ namespace kmipclient {
             name,
             group,
             k.to_core_key(),
-            request.getHeader().getProtocolVersion()
+            request.getHeader().getProtocolVersion(),
+            type
         )
     );
 
@@ -404,7 +412,10 @@ namespace kmipclient {
   }
 
   std::string KmipClient::op_register_secret(
-      const std::string &name, const std::string &group, const Secret &secret
+      const std::string &name,
+      const std::string &group,
+      const Secret &secret,
+      name_type type
   ) const {
     auto request = make_request_message();
     const auto batch_item_id = request.add_batch_item(
@@ -413,7 +424,8 @@ namespace kmipclient {
             group,
             secret.value(),
             secret.get_secret_type(),
-            request.getHeader().getProtocolVersion()
+            request.getHeader().getProtocolVersion(),
+            type
         )
     );
 
@@ -639,13 +651,17 @@ namespace kmipclient {
               "Required attribute 'State' missing from server response"
           );
         }
-        // Copy only the minimal set: state (typed) + optional name (generic).
+        // Copy only the minimal set: state (typed) + optional name (generic)
+        // with its Name Type.
         secret.set_state(server_attrs.object_state());
         if (server_attrs.has_attribute(KMIP_ATTR_NAME_NAME)) {
           secret.set_attribute(
               KMIP_ATTR_NAME_NAME,
               std::string(server_attrs.get(KMIP_ATTR_NAME_NAME))
           );
+          if (const auto type = server_attrs.name_type()) {
+            secret.attributes().set_name_type(*type);
+          }
         }
       }
 
@@ -759,10 +775,14 @@ namespace kmipclient {
   }
 
   std::vector<std::string> KmipClient::op_locate_by_name(
-      const std::string &name, object_type o_type
+      const std::string &name, object_type o_type, name_type type
   ) const {
     return locate_all(
-               false, name, o_type, MAX_BATCHES_IN_SEARCH * MAX_ITEMS_IN_BATCH
+               false,
+               name,
+               o_type,
+               MAX_BATCHES_IN_SEARCH * MAX_ITEMS_IN_BATCH,
+               type
     )
         .ids;
   }
@@ -837,7 +857,8 @@ namespace kmipclient {
       bool by_group,
       const std::string &filter,
       object_type o_type,
-      std::size_t max_ids
+      std::size_t max_ids,
+      kmipcore::name_type name_kind
   ) const {
     LocateOutcome outcome;
     if (max_ids == 0) {
@@ -865,7 +886,8 @@ namespace kmipclient {
           offset,
           page_size,
           &located_items,
-          kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE
+          kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE,
+          name_kind
       );
 
       if (got.empty()) {
@@ -962,7 +984,8 @@ namespace kmipclient {
           0,
           page_size,
           &located_items,
-          locate_response_size_limit(page_size)
+          locate_response_size_limit(page_size),
+          name_kind
       );
       const std::size_t known_before = result.size();
       const std::unordered_set<std::string> page_ids(got.begin(), got.end());
@@ -1042,7 +1065,8 @@ namespace kmipclient {
             offset,
             probe_page_size,
             &located_items,
-            kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE
+            kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE,
+            GROUP_SEARCH
         );
         if (page.empty()) {
           break;
@@ -1073,7 +1097,7 @@ namespace kmipclient {
   std::vector<std::string> KmipClient::op_locate_by_group(
       const std::string &group, object_type o_type, std::size_t max_ids
   ) const {
-    return locate_all(true, group, o_type, max_ids).ids;
+    return locate_all(true, group, o_type, max_ids, GROUP_SEARCH).ids;
   }
 
   std::vector<std::string> KmipClient::op_locate_page_by_group(
@@ -1090,7 +1114,8 @@ namespace kmipclient {
         offset,
         page_size,
         located_items,
-        kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE
+        kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE,
+        GROUP_SEARCH
     );
   }
 
@@ -1101,7 +1126,8 @@ namespace kmipclient {
       std::size_t offset,
       std::size_t page_size,
       std::optional<std::size_t> *located_items,
-      std::size_t max_response_size
+      std::size_t max_response_size,
+      kmipcore::name_type name_kind
   ) const {
     if (located_items != nullptr) {
       *located_items = std::nullopt;
@@ -1119,7 +1145,8 @@ namespace kmipclient {
             o_type,
             page_size,
             offset,
-            request.getHeader().getProtocolVersion()
+            request.getHeader().getProtocolVersion(),
+            name_kind
         )
     );
 
@@ -1153,7 +1180,7 @@ namespace kmipclient {
       return {};
     }
 
-    auto outcome = locate_all(true, "", o_type, max_ids);
+    auto outcome = locate_all(true, "", o_type, max_ids, GROUP_SEARCH);
     if (outcome.ids.size() >= max_ids || outcome.confirmed_complete) {
       return std::move(outcome.ids);
     }

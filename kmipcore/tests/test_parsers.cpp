@@ -1035,6 +1035,250 @@ void test_attributes_parser() {
   std::cout << "AttributesParser test passed" << std::endl;
 }
 
+// Every Name Type element under element, at any depth.
+void collect_name_types(
+    const std::shared_ptr<Element> &element, std::vector<int32_t> &out
+) {
+  if (element->tag == tag::KMIP_TAG_NAME_TYPE) {
+    out.push_back(element->toEnum());
+  }
+  if (const auto *structure = element->asStructure(); structure != nullptr) {
+    for (const auto &child : structure->items) {
+      collect_name_types(child, out);
+    }
+  }
+}
+
+// Register and Locate by name send the requested Name Type, in the KMIP 1.x
+// Attribute form and the 2.0 Name structure (KMIP 1.4 §3.2, 2.0 §4.32).
+void test_requests_carry_name_type() {
+  const std::vector<unsigned char> der(121, 0x30);
+  const Key key(der, KeyType::PRIVATE_KEY);
+  const std::vector<unsigned char> secret = {'s'};
+  for (const ProtocolVersion version :
+       {ProtocolVersion(1, 4), ProtocolVersion(2, 0)}) {
+    for (const name_type type :
+         {name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING,
+          name_type::KMIP_NAME_URI}) {
+      const std::shared_ptr<Element> payloads[] = {
+          RegisterKeyRequest("n", "g", key, version, type).getRequestPayload(),
+          RegisterSecretRequest(
+              "n",
+              "g",
+              secret,
+              secret_data_type::KMIP_SECDATA_PASSWORD,
+              version,
+              type
+          )
+              .getRequestPayload(),
+          LocateRequest(
+              false,
+              "n",
+              object_type::KMIP_OBJTYPE_SECRET_DATA,
+              0,
+              0,
+              version,
+              type
+          )
+              .getRequestPayload(),
+      };
+      for (const auto &payload : payloads) {
+        std::vector<int32_t> types;
+        collect_name_types(payload, types);
+        assert(types.size() == 1);
+        assert(types[0] == static_cast<int32_t>(type));
+      }
+    }
+    // Without the type, and Create and Register of a symmetric key, which
+    // take none: Uninterpreted Text String.
+    const std::vector<unsigned char> aes(32, 0x5A);
+    const std::shared_ptr<Element> defaults[] = {
+        RegisterKeyRequest("n", "g", key, version).getRequestPayload(),
+        RegisterSecretRequest(
+            "n", "g", secret, secret_data_type::KMIP_SECDATA_PASSWORD, version
+        )
+            .getRequestPayload(),
+        LocateRequest(
+            false, "n", object_type::KMIP_OBJTYPE_SECRET_DATA, 0, 0, version
+        )
+            .getRequestPayload(),
+        CreateSymmetricKeyRequest(
+            "n",
+            "g",
+            256,
+            static_cast<cryptographic_usage_mask>(
+                KMIP_CRYPTOMASK_ENCRYPT | KMIP_CRYPTOMASK_DECRYPT
+            ),
+            version
+        )
+            .getRequestPayload(),
+        RegisterSymmetricKeyRequest("n", "g", aes, version).getRequestPayload(),
+    };
+    for (const auto &payload : defaults) {
+      std::vector<int32_t> types;
+      collect_name_types(payload, types);
+      assert(types.size() == 1);
+      assert(
+          types[0] ==
+          static_cast<int32_t>(name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING)
+      );
+    }
+  }
+  std::cout << "Register/Locate Name Type test passed" << std::endl;
+}
+
+// name_type() is the type of the Name whose value get("Name") returns.
+void test_attributes_parser_name_type() {
+  // A KMIP 1.x Attribute whose value is a Name-like structure.
+  const auto v1_attribute = [](const std::string &attribute_name,
+                               const std::string &value,
+                               std::optional<name_type> type) {
+    auto name = Element::createStructure(tag::KMIP_TAG_ATTRIBUTE_VALUE);
+    name->asStructure()->add(
+        Element::createTextString(tag::KMIP_TAG_NAME_VALUE, value)
+    );
+    if (type) {
+      name->asStructure()->add(
+          Element::createEnumeration(
+              tag::KMIP_TAG_NAME_TYPE, static_cast<int32_t>(*type)
+          )
+      );
+    }
+    auto attribute = Element::createStructure(tag::KMIP_TAG_ATTRIBUTE);
+    attribute->asStructure()->add(
+        Element::createTextString(tag::KMIP_TAG_ATTRIBUTE_NAME, attribute_name)
+    );
+    attribute->asStructure()->add(name);
+    return attribute;
+  };
+  const auto v1_name = [&](const std::string &value,
+                           std::optional<name_type> type) {
+    return v1_attribute("Name", value, type);
+  };
+  const auto v2_name_with = [](const std::string &value,
+                               std::shared_ptr<Element> type) {
+    auto name = Element::createStructure(tag::KMIP_TAG_NAME);
+    name->asStructure()->add(
+        Element::createTextString(tag::KMIP_TAG_NAME_VALUE, value)
+    );
+    name->asStructure()->add(std::move(type));
+    return name;
+  };
+  const auto v2_name = [&](const std::string &value, name_type type) {
+    return v2_name_with(
+        value,
+        Element::createEnumeration(
+            tag::KMIP_TAG_NAME_TYPE, static_cast<int32_t>(type)
+        )
+    );
+  };
+  constexpr auto text = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING;
+  constexpr auto uri = name_type::KMIP_NAME_URI;
+
+  const struct {
+    std::vector<std::shared_ptr<Element>> attributes;
+    std::string value;
+    std::optional<name_type> type;
+  } cases[] = {
+      {{v1_name("a", uri)}, "a", uri},
+      {{v1_name("a", text)}, "a", text},
+      {{v1_name("a", uri), v1_name("b", text)}, "b", text},
+      {{v1_name("a", uri), v1_name("b", std::nullopt)}, "b", std::nullopt},
+      {{v2_name("a", uri)}, "a", uri},
+      {{v2_name("a", text), v2_name("b", uri)}, "b", uri},
+      {{v2_name("a", static_cast<name_type>(0x80000001u))},
+       "a",
+       static_cast<name_type>(0x80000001u)},
+      // Not a defined value, or not an Enumeration: the type is unknown,
+      // and the Name is still read.
+      {{v2_name("a", static_cast<name_type>(5))}, "a", std::nullopt},
+      {{v2_name_with(
+           "a", Element::createTextString(tag::KMIP_TAG_NAME_TYPE, "URI")
+       )},
+       "a",
+       std::nullopt},
+  };
+  for (const auto &c : cases) {
+    const auto parsed = AttributesParser::parse(c.attributes);
+    assert(parsed.get("Name") == c.value);
+    assert(parsed.name_type() == c.type);
+  }
+
+  // Only 8XXXXXXX values are extensions (1.4 §9.1.3.2.11, 2.0 §11.31); the
+  // Name is read either way.
+  const struct {
+    uint32_t value;
+    bool known;
+  } extensions[] = {
+      {0x80000000u, true},
+      {0x8FFFFFFFu, true},
+      {0x7FFFFFFFu, false},
+      {0x90000000u, false},
+      {0xFFFFFFFFu, false},
+  };
+  for (const auto &e : extensions) {
+    const auto type = static_cast<name_type>(e.value);
+    for (const auto &attribute : {v1_name("a", type), v2_name("a", type)}) {
+      const auto parsed = AttributesParser::parse({attribute});
+      assert(parsed.get("Name") == "a");
+      assert(
+          parsed.name_type() ==
+          (e.known ? std::optional<name_type>(type) : std::nullopt)
+      );
+    }
+  }
+
+  // Another 1.x structure with a Name Value is not the Name.
+  const auto custom = AttributesParser::parse(
+      {v1_name("a", uri), v1_attribute("Custom", "c", text)}
+  );
+  assert(custom.get("Name") == "a");
+  assert(custom.name_type() == uri);
+  assert(custom.get("Custom") == "c");
+
+  // Setting or removing the Name drops its type; merging keeps a Name
+  // Value and its type together.
+  Attributes no_name;
+  no_name.set_name_type(uri);
+  assert(!no_name.name_type().has_value());
+
+  Attributes attrs = AttributesParser::parse({v2_name("a", uri)});
+  attrs.set("Name", std::string("b"));
+  assert(!attrs.name_type().has_value());
+  attrs.set_name_type(uri);
+  attrs.remove("Name");
+  assert(!attrs.name_type().has_value());
+
+  // The other set() overloads clear it too, and a Name that is not a string
+  // gets no type.
+  void (*const set_not_string[])(Attributes &) = {
+      [](Attributes &a) { a.set("Name", int32_t{1}); },
+      [](Attributes &a) { a.set("Name", int64_t{1}); },
+      [](Attributes &a) { a.set("Name", true); },
+  };
+  for (const auto set : set_not_string) {
+    Attributes typed = AttributesParser::parse({v2_name("a", uri)});
+    set(typed);
+    assert(!typed.name_type().has_value());
+    typed.set_name_type(uri);
+    assert(!typed.name_type().has_value());
+  }
+
+  Attributes into_empty;
+  into_empty.merge(AttributesParser::parse({v2_name("a", uri)}));
+  assert(into_empty.get("Name") == "a");
+  assert(into_empty.name_type() == uri);
+
+  Attributes merged = AttributesParser::parse({v2_name("a", uri)});
+  merged.merge(Attributes{}.set("Object Group", std::string("g")));
+  assert(merged.name_type() == uri);
+  merged.merge(Attributes{}.set("Name", std::string("b")));
+  assert(merged.get("Name") == "b");
+  assert(!merged.name_type().has_value());
+
+  std::cout << "AttributesParser Name Type test passed" << std::endl;
+}
+
 void test_attributes_parser_extended() {
   std::vector<std::shared_ptr<Element>> attributes;
 
@@ -1609,6 +1853,8 @@ int main() {
   test_key_parser_checks_symmetric_key_material();
   test_register_key_request_key_format();
   test_attributes_parser();
+  test_attributes_parser_name_type();
+  test_requests_carry_name_type();
   test_attributes_parser_extended();
   test_attributes_parser_v2_typed();
   test_attributes_parser_rejects_out_of_range_enums();

@@ -1,5 +1,28 @@
 Unreleased
 
+    Register and Locate can send the Name Type of the Name attribute, and
+    Get and Get Attributes return it (PS-12045). Create still sends
+    Uninterpreted Text String:
+    - op_register_key(), op_register_secret() and op_locate_by_name() take
+      a trailing name_type argument. Its default, Uninterpreted Text
+      String, is what they always sent, so calls compile unchanged; a
+      pointer to one of these member functions has a new type. Locate
+      matches the whole Name (KMIP 1.4 section 4.9, 2.0 section 6.1.27),
+      so an object registered with a URI name is found by a Locate with
+      the URI type. PyKMIP stores every Name as Uninterpreted Text String:
+      there it is found only with the default type.
+    - Attributes::name_type() returns the Name Type of the Name whose
+      value get("Name") returns, for the objects of op_get_key(),
+      op_get_secret() and op_get_attributes(). With several Names it is the
+      type of the last one, as get("Name") is its value. A Name Type that
+      is not an Enumeration, a defined value or an extension (8XXXXXXX) is
+      left unknown. Setting or removing "Name" clears it;
+      set_name_type() sets it for a string "Name"; as_string_map() does
+      not show it.
+    - kmipcore's RegisterKeyRequest, RegisterSecretRequest and
+      LocateRequest take the same trailing argument after the protocol
+      version.
+
     NetClientOpenSSL sets SSL_OP_CLEANSE_PLAINTEXT (OpenSSL 3.0 and later):
     OpenSSL zeroes each decrypted TLS record in its read buffer once it has
     been read, and the buffer again when the connection is freed, so

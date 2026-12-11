@@ -116,13 +116,18 @@ namespace kmipclient {
      * @param name Value of the KMIP "Name" attribute.
      * @param group Value of the KMIP "Object Group" attribute.
      * @param k Key material and metadata to register.
+     * @param type Name Type of the "Name" attribute (KMIP 1.4 §3.2, 2.0
+     *        §4.32).
      * @return Unique identifier assigned by the KMIP server.
      * @throws kmipcore::KmipException on protocol or server-side failure, or
      * for a symmetric key without a Cryptographic Algorithm defined in the
      * client's KMIP version (raw key material does not carry it).
      */
     [[nodiscard]] std::string op_register_key(
-        const std::string &name, const std::string &group, const Key &k
+        const std::string &name,
+        const std::string &group,
+        const Key &k,
+        name_type type = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
     ) const;
 
     /**
@@ -130,11 +135,15 @@ namespace kmipclient {
      * @param name Value of the KMIP "Name" attribute.
      * @param group Value of the KMIP "Object Group" attribute.
      * @param secret Secret payload and type descriptor.
+     * @param type Name Type of the "Name" attribute.
      * @return Unique identifier assigned by the KMIP server.
      * @throws kmipcore::KmipException on protocol or server-side failure.
      */
     [[nodiscard]] std::string op_register_secret(
-        const std::string &name, const std::string &group, const Secret &secret
+        const std::string &name,
+        const std::string &group,
+        const Secret &secret,
+        name_type type = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
     ) const;
 
     /**
@@ -236,14 +245,19 @@ namespace kmipclient {
      *
      * @param name Object name to match.
      * @param o_type KMIP object type to search.
+     * @param type Name Type to match: servers match the whole Name
+     *        attribute (KMIP 1.4 §4.9, 2.0 §6.1.27).
      * @return Distinct matching object identifiers, at most
      *         MAX_BATCHES_IN_SEARCH * MAX_ITEMS_IN_BATCH of them.
      * @throws kmipcore::KmipException on protocol or server-side failure, or
      *         when the complete list cannot be determined (see
      *         op_locate_by_group()).
      */
-    [[nodiscard]] std::vector<std::string>
-        op_locate_by_name(const std::string &name, object_type o_type) const;
+    [[nodiscard]] std::vector<std::string> op_locate_by_name(
+        const std::string &name,
+        object_type o_type,
+        name_type type = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
+    ) const;
 
     /**
      * @brief Executes KMIP Locate using the object group filter.
@@ -450,7 +464,8 @@ namespace kmipclient {
         bool by_group,
         const std::string &filter,
         object_type o_type,
-        std::size_t max_ids
+        std::size_t max_ids,
+        kmipcore::name_type name_kind
     ) const;
 
     void probe_all(
@@ -464,7 +479,8 @@ namespace kmipclient {
         std::size_t offset,
         std::size_t page_size,
         std::optional<std::size_t> *located_items,
-        std::size_t max_response_size
+        std::size_t max_response_size,
+        kmipcore::name_type name_kind
     ) const;
 
     [[nodiscard]] std::unique_ptr<Key> key_from_get_response(

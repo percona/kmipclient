@@ -127,7 +127,10 @@ namespace kmipcore {
       attribute->asStructure()->add(attribute_value);
       return attribute;
     }
-    std::shared_ptr<Element> make_name_attribute(const std::string &value) {
+    std::shared_ptr<Element> make_name_attribute(
+        const std::string &value,
+        name_type type = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
+    ) {
       auto attribute_value =
           Element::createStructure(tag::KMIP_TAG_ATTRIBUTE_VALUE);
       attribute_value->asStructure()->add(
@@ -135,7 +138,7 @@ namespace kmipcore {
       );
       attribute_value->asStructure()->add(
           Element::createEnumeration(
-              tag::KMIP_TAG_NAME_TYPE, KMIP_NAME_UNINTERPRETED_TEXT_STRING
+              tag::KMIP_TAG_NAME_TYPE, static_cast<int32_t>(type)
           )
       );
       auto attribute = Element::createStructure(tag::KMIP_TAG_ATTRIBUTE);
@@ -407,14 +410,17 @@ namespace kmipcore {
     // Attributes container (no Attribute name/value wrappers).
     // -------------------------------------------------------------------------
 
-    std::shared_ptr<Element> make_v2_name_struct(const std::string &value) {
+    std::shared_ptr<Element> make_v2_name_struct(
+        const std::string &value,
+        name_type type = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
+    ) {
       auto name = Element::createStructure(tag::KMIP_TAG_NAME);
       name->asStructure()->add(
           Element::createTextString(tag::KMIP_TAG_NAME_VALUE, value)
       );
       name->asStructure()->add(
           Element::createEnumeration(
-              tag::KMIP_TAG_NAME_TYPE, KMIP_NAME_UNINTERPRETED_TEXT_STRING
+              tag::KMIP_TAG_NAME_TYPE, static_cast<int32_t>(type)
           )
       );
       return name;
@@ -492,7 +498,7 @@ namespace kmipcore {
      *        (secret data) request.
      */
     std::shared_ptr<Element> make_v2_register_secret_attrs(
-        const std::string &name, const std::string &group
+        const std::string &name, const std::string &group, name_type type
     ) {
       auto attrs = Element::createStructure(tag::KMIP_TAG_ATTRIBUTES);
       attrs->asStructure()->add(
@@ -501,7 +507,7 @@ namespace kmipcore {
               KMIP_CRYPTOMASK_DERIVE_KEY | KMIP_CRYPTOMASK_EXPORT
           )
       );
-      attrs->asStructure()->add(make_v2_name_struct(name));
+      attrs->asStructure()->add(make_v2_name_struct(name, type));
       if (!group.empty()) {
         attrs->asStructure()->add(
             Element::createTextString(tag::KMIP_TAG_OBJECT_GROUP, group)
@@ -518,10 +524,11 @@ namespace kmipcore {
         const std::string &name,
         const std::string &group,
         const Key &key,
-        const ProtocolVersion &version
+        const ProtocolVersion &version,
+        name_type type
     ) {
       auto attrs = Element::createStructure(tag::KMIP_TAG_ATTRIBUTES);
-      attrs->asStructure()->add(make_v2_name_struct(name));
+      attrs->asStructure()->add(make_v2_name_struct(name, type));
       if (!group.empty()) {
         attrs->asStructure()->add(
             Element::createTextString(tag::KMIP_TAG_OBJECT_GROUP, group)
@@ -715,7 +722,8 @@ namespace kmipcore {
       const std::string &name,
       const std::string &group,
       const Key &key,
-      ProtocolVersion version
+      ProtocolVersion version,
+      name_type type
   ) {
     setOperation(KMIP_OP_REGISTER);
 
@@ -730,12 +738,12 @@ namespace kmipcore {
     if (detail::use_attributes_container(version)) {
       // KMIP 2.0: properly typed elements in Attributes container.
       payload->asStructure()->add(
-          detail::make_v2_register_key_attrs(name, group, key, version)
+          detail::make_v2_register_key_attrs(name, group, key, version, type)
       );
     } else {
       // KMIP 1.x: Attribute name/value pairs in TemplateAttribute.
       std::vector<std::shared_ptr<Element>> attributes;
-      attributes.push_back(detail::make_name_attribute(name));
+      attributes.push_back(detail::make_name_attribute(name, type));
       if (!group.empty()) {
         attributes.push_back(
             detail::make_text_attribute("Object Group", group)
@@ -795,7 +803,8 @@ namespace kmipcore {
       const std::string &group,
       std::span<const unsigned char> secret,
       secret_data_type secret_type,
-      ProtocolVersion version
+      ProtocolVersion version,
+      name_type type
   ) {
     setOperation(KMIP_OP_REGISTER);
 
@@ -808,7 +817,7 @@ namespace kmipcore {
 
     if (detail::use_attributes_container(version)) {
       payload->asStructure()->add(
-          detail::make_v2_register_secret_attrs(name, group)
+          detail::make_v2_register_secret_attrs(name, group, type)
       );
     } else {
       std::vector<std::shared_ptr<Element>> attributes;
@@ -818,7 +827,7 @@ namespace kmipcore {
               KMIP_CRYPTOMASK_DERIVE_KEY | KMIP_CRYPTOMASK_EXPORT
           )
       );
-      attributes.push_back(detail::make_name_attribute(name));
+      attributes.push_back(detail::make_name_attribute(name, type));
       if (!group.empty()) {
         attributes.push_back(
             detail::make_text_attribute("Object Group", group)
@@ -840,7 +849,8 @@ namespace kmipcore {
       object_type obj_type,
       size_t max_items,
       size_t offset,
-      ProtocolVersion version
+      ProtocolVersion version,
+      name_type type
   ) {
     setOperation(KMIP_OP_LOCATE);
 
@@ -890,7 +900,7 @@ namespace kmipcore {
               Element::createTextString(tag::KMIP_TAG_OBJECT_GROUP, name)
           );
         } else {
-          attrs->asStructure()->add(detail::make_v2_name_struct(name));
+          attrs->asStructure()->add(detail::make_v2_name_struct(name, type));
         }
       }
       payload->asStructure()->add(attrs);
@@ -907,7 +917,7 @@ namespace kmipcore {
               detail::make_text_attribute("Object Group", name)
           );
         } else {
-          payload->asStructure()->add(detail::make_name_attribute(name));
+          payload->asStructure()->add(detail::make_name_attribute(name, type));
         }
       }
     }
