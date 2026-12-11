@@ -12798,13 +12798,13 @@ kmip_decode_int32_be (KMIP *ctx, void *value)
 {
   CHECK_BUFFER_FULL (ctx, sizeof (int32));
 
-  int32 *i = (int32 *)value;
-
-  *i = 0;
-  *i |= ((int32)*ctx->index++ << 24);
-  *i |= ((int32)*ctx->index++ << 16);
-  *i |= ((int32)*ctx->index++ << 8);
-  *i |= ((int32)*ctx->index++ << 0);
+  /* Shift as unsigned: a signed left shift into bit 31 is undefined. */
+  uint32 u = 0;
+  u |= ((uint32)*ctx->index++ << 24);
+  u |= ((uint32)*ctx->index++ << 16);
+  u |= ((uint32)*ctx->index++ << 8);
+  u |= ((uint32)*ctx->index++ << 0);
+  memcpy (value, &u, sizeof (u));
 
   return (KMIP_OK);
 }
@@ -15142,10 +15142,10 @@ kmip_decode_response_batch_item (KMIP *ctx, ResponseBatchItem *value)
   //In case of some error reported by server we should not decode response payload because it is empty
   if (value->result_status == KMIP_STATUS_OPERATION_FAILED)
     {
-      //make 0-terminated string for kmip_set_error_message()
-      char msg[value->result_message->size+1];
-      kmip_copy_textstring(msg, value->result_message,value->result_message->size+1);
-      kmip_set_error_message(ctx, msg);
+      // The Result Message is optional (KMIP 1.4 §6.11, 2.0 §9.17).
+      kmip_init_error_message (ctx);
+      if (ctx->error_message != NULL && ctx->error_message_size > 0)
+        kmip_copy_textstring (ctx->error_message, value->result_message, ctx->error_message_size - 1);
       kmip_push_error_frame (ctx, __func__, __LINE__);
       return KMIP_OK;
     }

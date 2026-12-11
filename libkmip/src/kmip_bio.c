@@ -6,6 +6,7 @@
  * repository for more information.
  */
 
+#include <limits.h>
 #include <openssl/ssl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,88 @@ kmip_free_encoding_and_ctx(KMIP *ctx, uint8 **encoding, size_t buffer_total_size
   *encoding = NULL;
   kmip_set_buffer(ctx, NULL, 0);
   kmip_destroy(ctx);
+}
+
+/* BIO_read() returns at most one TLS record per call: read until n bytes
+   have arrived. Returns the number of bytes read, or BIO_read()'s error. */
+static int
+kmip_bio_read_all (BIO *bio, uint8 *buffer, int n)
+{
+  int total = 0;
+  while (total < n)
+    {
+      int recv = BIO_read (bio, buffer + total, n - total);
+      if (recv <= 0)
+        return (recv < 0 ? recv : total);
+      total += recv;
+    }
+  return (total);
+}
+
+/* The response length from the message header, a signed 32-bit value. */
+static int
+kmip_check_response_length (int length, int max_message_size)
+{
+  if (length < 0)
+    return (KMIP_MALFORMED_RESPONSE);
+  /* The 8-byte header plus the body must fit in an int. */
+  if (length > max_message_size || length > INT_MAX - 8)
+    return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
+  return (KMIP_OK);
+}
+
+/* Reads one response message: the 8-byte header, then a body of the length
+   the header gives. On success, *encoding holds the whole message, *size
+   bytes allocated with ctx's allocator. On failure nothing stays allocated.
+   ctx's buffer is cleared either way. */
+static int
+kmip_bio_read_response (KMIP *ctx, BIO *bio, uint8 **encoding, size_t *size)
+{
+  *encoding = NULL;
+  *size     = 0;
+  kmip_set_buffer (ctx, NULL, 0);
+
+  uint8 *message = ctx->calloc_func (ctx->state, 1, 8);
+  if (message == NULL)
+    return (KMIP_MEMORY_ALLOC_FAILED);
+
+  if (kmip_bio_read_all (bio, message, 8) != 8)
+    {
+      kmip_free_buffer (ctx, message, 8);
+      return (KMIP_IO_FAILURE);
+    }
+
+  kmip_set_buffer (ctx, message, 8);
+  ctx->index += 4;
+  int length = 0;
+  kmip_decode_int32_be (ctx, &length);
+  kmip_set_buffer (ctx, NULL, 0);
+
+  const int length_result = kmip_check_response_length (length, ctx->max_message_size);
+  if (length_result != KMIP_OK)
+    {
+      kmip_free_buffer (ctx, message, 8);
+      return (length_result);
+    }
+
+  uint8 *extended = ctx->realloc_func (ctx->state, message, 8 + (size_t)length);
+  if (extended == NULL)
+    {
+      kmip_free_buffer (ctx, message, 8);
+      return (KMIP_MEMORY_ALLOC_FAILED);
+    }
+  message = extended;
+  ctx->memset_func (message + 8, 0, length);
+
+  if (kmip_bio_read_all (bio, message + 8, length) != length)
+    {
+      kmip_free_buffer (ctx, message, 8 + (size_t)length);
+      return (KMIP_IO_FAILURE);
+    }
+
+  *encoding = message;
+  *size     = 8 + (size_t)length;
+  return (KMIP_OK);
 }
 
 int
@@ -136,55 +219,18 @@ kmip_bio_create_symmetric_key (BIO *bio, TemplateAttribute *template_attribute, 
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
     {
       kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
+      return (read_result);
     }
 
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    encoding = extended;
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
+  buffer_blocks     = 1;
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation results. */
@@ -351,55 +397,18 @@ kmip_bio_register_symmetric_key (BIO *bio, TemplateAttribute *template_attribute
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
     {
       kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
+      return (read_result);
     }
 
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    encoding = extended;
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
+  buffer_blocks     = 1;
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation results. */
@@ -549,64 +558,18 @@ kmip_bio_destroy_symmetric_key (BIO *bio, char *uuid, int uuid_size)
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
     {
       kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
+      return (read_result);
     }
 
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (extended == NULL)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_MEMORY_ALLOC_FAILED);
-    }
-  else
-    {
-      encoding = extended;
-      extended = NULL;
-    }
-
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
+  buffer_blocks     = 1;
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation result status. */
@@ -749,57 +712,18 @@ kmip_bio_activate_symmetric_key (BIO *bio, char *id, int id_size)
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
     {
       kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
+      return (read_result);
     }
 
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    {
-      encoding = extended;
-    }
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
+  buffer_blocks     = 1;
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
   /* Decode the response message and retrieve the operation result status. */
   ResponseMessage resp_m        = { 0 };
@@ -944,57 +868,18 @@ kmip_bio_get_symmetric_key (BIO *bio, char *id, int id_size, char **key, int *ke
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
     {
       kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
+      return (read_result);
     }
 
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    {
-      encoding = extended;
-    }
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
+  buffer_blocks     = 1;
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation result status. */
@@ -1043,7 +928,8 @@ kmip_bio_get_symmetric_key (BIO *bio, char *id, int id_size, char **key, int *ke
 
   SymmetricKey *symmetric_key = (SymmetricKey *)pld->object;
   KeyBlock     *block         = symmetric_key->key_block;
-  if ((block->key_format_type != KMIP_KEYFORMAT_RAW) || (block->key_wrapping_data != NULL))
+  if ((block->key_format_type != KMIP_KEYFORMAT_RAW) || (block->key_wrapping_data != NULL)
+      || (block->key_value_type != KMIP_TYPE_STRUCTURE))
     {
       kmip_free_response_message (&ctx, &resp_m);
       kmip_set_buffer (&ctx, NULL, 0);
@@ -1096,7 +982,8 @@ kmip_set_last_result (ResponseBatchItem *value)
       last_result.result_status = value->result_status;
       last_result.result_reason = value->result_reason;
       if (value->result_message)
-        kmip_copy_textstring (last_result.result_message, value->result_message, sizeof (last_result.result_message));
+        kmip_copy_textstring (last_result.result_message, value->result_message,
+                              sizeof (last_result.result_message) - 1);
       else
         last_result.result_message[0] = 0;
     }
@@ -1223,60 +1110,17 @@ kmip_bio_create_symmetric_key_with_context (KMIP *ctx, BIO *bio, TemplateAttribu
   encoding = NULL;
   kmip_set_buffer (ctx, NULL, 0);
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
+    {
+      return (read_result);
+    }
+
   buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx->calloc_func (ctx->state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
-    return (KMIP_MEMORY_ALLOC_FAILED);
-
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (ctx, NULL, 0);
-      return (KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (ctx, encoding, buffer_total_size);
-  ctx->index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (ctx, &length);
-  kmip_rewind (ctx);
-  if (length > ctx->max_message_size)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (ctx, NULL, 0);
-      return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (ctx, NULL, 0);
-  uint8 *extended = ctx->realloc_func (ctx->state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    {
-      encoding = extended;
-    }
-  ctx->memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (ctx, NULL, 0);
-      return (KMIP_IO_FAILURE);
-    }
-
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation results. */
@@ -1426,6 +1270,7 @@ kmip_bio_get_symmetric_key_with_context (KMIP *ctx, BIO *bio, char *uuid, int uu
       encoding = ctx->calloc_func (ctx->state, buffer_blocks, buffer_block_size);
       if (encoding == NULL)
         {
+          kmip_set_buffer (ctx, NULL, 0);
           return (KMIP_MEMORY_ALLOC_FAILED);
         }
 
@@ -1437,6 +1282,7 @@ kmip_bio_get_symmetric_key_with_context (KMIP *ctx, BIO *bio, char *uuid, int uu
     {
       kmip_free_buffer (ctx, encoding, buffer_total_size);
       encoding = NULL;
+      kmip_set_buffer (ctx, NULL, 0);
       return (encode_result);
     }
 
@@ -1444,66 +1290,26 @@ kmip_bio_get_symmetric_key_with_context (KMIP *ctx, BIO *bio, char *uuid, int uu
   if (sent != ctx->index - ctx->buffer)
     {
       kmip_free_buffer (ctx, encoding, buffer_total_size);
+      kmip_set_buffer (ctx, NULL, 0);
       return (KMIP_IO_FAILURE);
     }
 
   kmip_free_buffer (ctx, encoding, buffer_total_size);
   encoding = NULL;
-
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx->calloc_func (ctx->state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
-    {
-      return (KMIP_MEMORY_ALLOC_FAILED);
-    }
-
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      return (KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (ctx, encoding, buffer_total_size);
-  ctx->index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (ctx, &length);
-  kmip_rewind (ctx);
-  if (length > ctx->max_message_size)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
   kmip_set_buffer (ctx, NULL, 0);
-  uint8 *extended = ctx->realloc_func (ctx->state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    {
-      encoding = extended;
-    }
-  ctx->memset_func (encoding + buffer_total_size, 0, length);
 
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
     {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      return (KMIP_IO_FAILURE);
+      return (read_result);
     }
 
-  kmip_set_buffer (ctx, encoding, buffer_total_size);
+  buffer_blocks     = 1;
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
+  kmip_set_buffer (ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation result status. */
   ResponseMessage resp_m        = { 0 };
@@ -1513,6 +1319,7 @@ kmip_bio_get_symmetric_key_with_context (KMIP *ctx, BIO *bio, char *uuid, int uu
       kmip_free_response_message (ctx, &resp_m);
       kmip_free_buffer (ctx, encoding, buffer_total_size);
       encoding = NULL;
+      kmip_set_buffer (ctx, NULL, 0);
       return (decode_result);
     }
 
@@ -1549,7 +1356,8 @@ kmip_bio_get_symmetric_key_with_context (KMIP *ctx, BIO *bio, char *uuid, int uu
 
   SymmetricKey *symmetric_key = (SymmetricKey *)pld->object;
   KeyBlock     *block         = symmetric_key->key_block;
-  if ((block->key_format_type != KMIP_KEYFORMAT_RAW) || (block->key_wrapping_data != NULL))
+  if ((block->key_format_type != KMIP_KEYFORMAT_RAW) || (block->key_wrapping_data != NULL)
+      || (block->key_value_type != KMIP_TYPE_STRUCTURE))
     {
       kmip_free_response_message (ctx, &resp_m);
       kmip_set_buffer (ctx, NULL, 0);
@@ -1691,62 +1499,17 @@ kmip_bio_destroy_symmetric_key_with_context (KMIP *ctx, BIO *bio, char *uuid, in
   encoding = NULL;
   kmip_set_buffer (ctx, NULL, 0);
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
+    {
+      return (read_result);
+    }
+
   buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx->calloc_func (ctx->state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
-    {
-      return (KMIP_MEMORY_ALLOC_FAILED);
-    }
-
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (ctx, NULL, 0);
-      return (KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (ctx, encoding, buffer_total_size);
-  ctx->index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (ctx, &length);
-  kmip_rewind (ctx);
-  if (length > ctx->max_message_size)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (ctx, NULL, 0);
-      return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (ctx, NULL, 0);
-  uint8 *extended = ctx->realloc_func (ctx->state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    {
-      encoding = extended;
-    }
-  ctx->memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (ctx, NULL, 0);
-      return (KMIP_IO_FAILURE);
-    }
-
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation result status. */
@@ -1899,6 +1662,7 @@ kmip_bio_locate_with_context (KMIP *ctx, BIO *bio, Attribute *attribs, size_t at
 
   int result = kmip_bio_send_request_encoding (ctx, bio, (char *)encoding, ctx->index - ctx->buffer, &response,
                                                &response_size);
+  kmip_free_locate_request_payload (ctx, &lrp);
   if (result < 0)
     {
       kmip_free_buffer (ctx, encoding, buffer_total_size);
@@ -1908,8 +1672,6 @@ kmip_bio_locate_with_context (KMIP *ctx, BIO *bio, Attribute *attribs, size_t at
       kmip_set_buffer (ctx, NULL, 0);
       return (result);
     }
-
-  kmip_free_locate_request_payload (ctx, &lrp);
 
   kmip_free_buffer (ctx, encoding, buffer_total_size);
   encoding = NULL;
@@ -1971,65 +1733,17 @@ kmip_bio_send_request_encoding (KMIP *ctx, BIO *bio, char *request, int request_
       return (KMIP_IO_FAILURE);
     }
 
-  /* Read the response message. Dynamically resize the receiving buffer */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  size_t buffer_blocks     = 1;
-  size_t buffer_block_size = 8;
-  size_t buffer_total_size = buffer_blocks * buffer_block_size;
-
-  uint8 *encoding = ctx->calloc_func (ctx->state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
+  /* Read the response message. */
+  uint8 *encoding    = NULL;
+  size_t encoded_len = 0;
+  int    read_result = kmip_bio_read_response (ctx, bio, &encoding, &encoded_len);
+  if (read_result != KMIP_OK)
     {
-      return (KMIP_MEMORY_ALLOC_FAILED);
+      return (read_result);
     }
 
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      return (KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (ctx, encoding, buffer_total_size);
-  ctx->index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (ctx, &length);
-  kmip_rewind (ctx);
-  if (length > ctx->max_message_size)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (ctx, NULL, 0);
-      return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (ctx, NULL, 0);
-  uint8 *extended = ctx->realloc_func (ctx->state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    {
-      encoding = extended;
-    }
-  ctx->memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_buffer (ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (ctx, NULL, 0);
-      return (KMIP_IO_FAILURE);
-    }
-
-  *response_size = buffer_total_size;
+  *response_size = (int)encoded_len;
   *response      = (char *)encoding;
-
-  kmip_set_buffer (ctx, NULL, 0);
 
   return (KMIP_OK);
 }
@@ -2285,57 +1999,18 @@ kmip_bio_get_name_attribute (BIO *bio, char *id, int id_size, char **name, int *
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
     {
       kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
+      return (read_result);
     }
 
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    {
-      encoding = extended;
-    }
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return(KMIP_IO_FAILURE);
-    }
-
+  buffer_blocks     = 1;
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation result status. */
@@ -2519,76 +2194,18 @@ kmip_bio_revoke (BIO *bio, char *id, int id_size, char *message, int message_siz
   encoding = NULL;
   kmip_set_buffer (&ctx, NULL, 0);
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
+    {
+      kmip_destroy (&ctx);
+      return (read_result);
+    }
+
   buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
-    {
-      kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
-    }
-
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (&ctx, NULL, 0);
-      kmip_destroy (&ctx);
-      return (KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (&ctx, NULL, 0);
-      kmip_destroy (&ctx);
-      return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (extended == NULL)
-    {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (&ctx, NULL, 0);
-      kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
-    }
-  else
-    {
-      encoding = extended;
-      extended = NULL;
-    }
-
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (&ctx, NULL, 0);
-      kmip_destroy (&ctx);
-      return (KMIP_IO_FAILURE);
-    }
-
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation result status. */
@@ -2741,64 +2358,18 @@ kmip_bio_register_secret (BIO *bio, TemplateAttribute *template_attribute, char 
   kmip_free_buffer (&ctx, encoding, buffer_total_size);
   encoding = NULL;
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
+    {
+      kmip_destroy (&ctx);
+      return (read_result);
+    }
+
   buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
-    {
-      kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
-    }
-
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (&ctx, NULL, 0);
-      kmip_destroy (&ctx);
-      return (KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (&ctx, NULL, 0);
-      kmip_destroy (&ctx);
-      return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (encoding != extended)
-    encoding = extended;
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_buffer (&ctx, encoding, buffer_total_size);
-      encoding = NULL;
-      kmip_set_buffer (&ctx, NULL, 0);
-      kmip_destroy (&ctx);
-      return (KMIP_IO_FAILURE);
-    }
-
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation results. */
@@ -2966,59 +2537,18 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
   encoding = NULL;
   kmip_set_buffer (&ctx, NULL, 0);
 
-  /* Read the response message. Dynamically resize the encoding buffer  */
-  /* to align with the message size advertised by the message encoding. */
-  /* Reject the message if the message size is too large.               */
-  buffer_blocks     = 1;
-  buffer_block_size = 8;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-  if (encoding == NULL)
+  /* Read the response message. */
+  size_t response_size = 0;
+  int    read_result   = kmip_bio_read_response (&ctx, bio, &encoding, &response_size);
+  if (read_result != KMIP_OK)
     {
       kmip_destroy (&ctx);
-      return (KMIP_MEMORY_ALLOC_FAILED);
+      return (read_result);
     }
 
-  int recv = BIO_read (bio, encoding, buffer_total_size);
-  if ((size_t)recv != buffer_total_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return (KMIP_IO_FAILURE);
-    }
-
-  kmip_set_buffer (&ctx, encoding, buffer_total_size);
-  ctx.index += 4;
-  int length = 0;
-
-  kmip_decode_int32_be (&ctx, &length);
-  kmip_rewind (&ctx);
-  if (length > ctx.max_message_size)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return (KMIP_EXCEED_MAX_MESSAGE_SIZE);
-    }
-
-  kmip_set_buffer (&ctx, NULL, 0);
-  uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (extended == NULL)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return (KMIP_MEMORY_ALLOC_FAILED);
-    }
-  encoding = extended;
-  ctx.memset_func (encoding + buffer_total_size, 0, length);
-
-  buffer_block_size += length;
-  buffer_total_size = buffer_blocks * buffer_block_size;
-
-  recv = BIO_read (bio, encoding + 8, length);
-  if (recv != length)
-    {
-      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
-      return (KMIP_IO_FAILURE);
-    }
-
+  buffer_blocks     = 1;
+  buffer_block_size = response_size;
+  buffer_total_size = response_size;
   kmip_set_buffer (&ctx, encoding, buffer_block_size);
 
   /* Decode the response message and retrieve the operation result status. */
@@ -3067,8 +2597,8 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
 
   SecretData *secret = (SecretData *)pld->object;
   KeyBlock   *block  = secret->key_block;
-  if ( ! (block->key_format_type == KMIP_KEYFORMAT_OPAQUE || block->key_format_type == KMIP_KEYFORMAT_RAW)
-       || (block->key_wrapping_data != NULL))
+  if (!(block->key_format_type == KMIP_KEYFORMAT_OPAQUE || block->key_format_type == KMIP_KEYFORMAT_RAW)
+      || (block->key_wrapping_data != NULL) || (block->key_value_type != KMIP_TYPE_STRUCTURE))
     {
       kmip_free_response_message (&ctx, &resp_m);
       kmip_set_buffer (&ctx, NULL, 0);
