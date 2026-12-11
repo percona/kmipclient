@@ -211,6 +211,10 @@ namespace kmipcore {
     return state_.value_or(state::KMIP_STATE_PRE_ACTIVE);
   }
 
+  std::optional<kmipcore::name_type> Attributes::name_type() const noexcept {
+    return name_type_;
+  }
+
   // ---------------------------------------------------------------------------
   // Typed setters
   // ---------------------------------------------------------------------------
@@ -245,11 +249,22 @@ namespace kmipcore {
     return *this;
   }
 
+  Attributes &Attributes::set_name_type(kmipcore::name_type type) noexcept {
+    // "Name" fits the small-string buffer: the lookup does not allocate.
+    if (generic_.contains(std::string(KMIP_ATTR_NAME_NAME))) {
+      name_type_ = type;
+    }
+    return *this;
+  }
+
   // ---------------------------------------------------------------------------
   // Generic setters — with routing for well-known names
   // ---------------------------------------------------------------------------
 
   Attributes &Attributes::set(std::string_view name, std::string value) {
+    if (name == KMIP_ATTR_NAME_NAME) {
+      name_type_.reset();
+    }
     if (name == KMIP_ATTR_NAME_CRYPTO_ALG) {
       if (const auto parsed = parse_algorithm_string(value); parsed) {
         algo_ = *parsed;
@@ -286,6 +301,9 @@ namespace kmipcore {
   }
 
   Attributes &Attributes::set(std::string_view name, int32_t value) noexcept {
+    if (name == KMIP_ATTR_NAME_NAME) {
+      name_type_.reset();
+    }
     if (name == KMIP_ATTR_NAME_CRYPTO_LEN) {
       crypto_length_ = value;
       return *this;
@@ -313,16 +331,25 @@ namespace kmipcore {
   }
 
   Attributes &Attributes::set(std::string_view name, int64_t value) noexcept {
+    if (name == KMIP_ATTR_NAME_NAME) {
+      name_type_.reset();
+    }
     generic_[std::string(name)] = value;
     return *this;
   }
 
   Attributes &Attributes::set(std::string_view name, bool value) noexcept {
+    if (name == KMIP_ATTR_NAME_NAME) {
+      name_type_.reset();
+    }
     generic_[std::string(name)] = value;
     return *this;
   }
 
   void Attributes::remove(std::string_view name) noexcept {
+    if (name == KMIP_ATTR_NAME_NAME) {
+      name_type_.reset();
+    }
     generic_.erase(std::string(name));
   }
 
@@ -438,6 +465,10 @@ namespace kmipcore {
     }
     for (const auto &[k, v] : other.generic_) {
       generic_[k] = v;
+    }
+    // The Name Type goes with the Name Value it came with.
+    if (other.generic_.contains(std::string(KMIP_ATTR_NAME_NAME))) {
+      name_type_ = other.name_type_;
     }
     return *this;
   }

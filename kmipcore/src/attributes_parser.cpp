@@ -52,6 +52,29 @@ namespace kmipcore {
       return oss.str();
     }
 
+    /** Stores the Name Value and Name Type of a Name structure (KMIP 1.4
+     *  §3.2, 2.0 §4.32), so that they come from the same instance.
+     *  Returns false when it has no Name Value. */
+    bool store_name(Attributes &result, const Element &name) {
+      const auto name_value = name.getChild(tag::KMIP_TAG_NAME_VALUE);
+      if (!name_value) {
+        return false;
+      }
+      result.set(KMIP_ATTR_NAME_NAME, name_value->toString());
+      // A Name Type that is not an Enumeration, or not a value the spec
+      // defines (1.4 §9.1.3.2.11, 2.0 §11.31), is left unknown, so that the
+      // object can still be read.
+      const auto name_type = name.getChild(tag::KMIP_TAG_NAME_TYPE);
+      if (name_type && name_type->type == type::KMIP_TYPE_ENUMERATION) {
+        const auto value = static_cast<uint32_t>(name_type->toEnum());
+        if (value == KMIP_NAME_UNINTERPRETED_TEXT_STRING ||
+            value == KMIP_NAME_URI || (value & 0x80000000u) != 0) {
+          result.set_name_type(static_cast<kmipcore::name_type>(value));
+        }
+      }
+      return true;
+    }
+
     /** Store one KMIP attribute element into @p result, preserving native types
      *  for user-defined / generic attributes. */
     void store_generic(
@@ -98,7 +121,9 @@ namespace kmipcore {
           result.set(name, static_cast<int64_t>(value->toInterval()));
           break;
         case type::KMIP_TYPE_STRUCTURE:
-          // Name attribute: extract the NameValue child.
+          if (name == KMIP_ATTR_NAME_NAME && store_name(result, *value)) {
+            break;
+          }
           if (auto name_val = value->getChild(tag::KMIP_TAG_NAME_VALUE);
               name_val) {
             result.set(name, name_val->toString());
@@ -142,11 +167,7 @@ namespace kmipcore {
           result.set_state(checked_state(elem->toEnum()));
           break;
         case tag::KMIP_TAG_NAME:
-          // Name is a Structure: { Name Value (TextString), Name Type (Enum) }
-          if (const auto name_val = elem->getChild(tag::KMIP_TAG_NAME_VALUE);
-              name_val) {
-            result.set(std::string(KMIP_ATTR_NAME_NAME), name_val->toString());
-          }
+          (void) store_name(result, *elem);
           break;
         case tag::KMIP_TAG_OBJECT_GROUP:
           result.set(std::string(KMIP_ATTR_NAME_GROUP), elem->toString());

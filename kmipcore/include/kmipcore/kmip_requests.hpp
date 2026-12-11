@@ -166,7 +166,8 @@ namespace kmipcore {
         const std::string &name,
         const std::string &group,
         const Key &key,
-        ProtocolVersion version = {}
+        ProtocolVersion version = {},
+        name_type type = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
     );
   };
 
@@ -185,7 +186,8 @@ namespace kmipcore {
         const std::string &group,
         std::span<const unsigned char> secret,
         secret_data_type secret_type,
-        ProtocolVersion version = {}
+        ProtocolVersion version = {},
+        name_type type = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
     );
   };
 
@@ -208,7 +210,8 @@ namespace kmipcore {
         object_type obj_type,
         size_t max_items = 0,
         size_t offset = 0,
-        ProtocolVersion version = {}
+        ProtocolVersion version = {},
+        name_type type = name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING
     );
   };
 
