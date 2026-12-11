@@ -15,7 +15,9 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <sstream>
+#include <string>
 
 namespace kmipclient {
 #define KMIP_MSG_LENGTH_BYTES 8
@@ -162,13 +164,24 @@ namespace kmipclient {
       kmipcore::secure_bytes &response_bytes,
       size_t max_message_size
   ) {
+    // A refused request leaves the connection as it is.
+    if (request_bytes.empty()) {
+      throw KmipIOException(
+          kmipcore::KMIP_IO_FAILURE, "Can not send empty KMIP request."
+      );
+    }
+    // IOUtils::send() counts the bytes in an int.
+    if (request_bytes.size() >
+        static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw KmipIOException(
+          kmipcore::KMIP_EXCEED_MAX_MESSAGE_SIZE,
+          "KMIP request of " + std::to_string(request_bytes.size()) +
+              " bytes is too large to send (at most " +
+              std::to_string(std::numeric_limits<int>::max()) + " bytes)"
+      );
+    }
     try {
       log_debug("request", request_bytes);
-      if (request_bytes.empty()) {
-        throw KmipIOException(
-            kmipcore::KMIP_IO_FAILURE, "Can not send empty KMIP request."
-        );
-      }
       // Reconnecting after an earlier failure has its own timeout_ms and is
       // not part of the exchange.
       if (!net_client.is_connected() && !net_client.connect()) {

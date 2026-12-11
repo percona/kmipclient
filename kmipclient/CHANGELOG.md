@@ -1,5 +1,11 @@
 Unreleased
 
+    IOUtils::do_exchange() refuses a request larger than INT_MAX bytes with
+    KMIP_EXCEED_MAX_MESSAGE_SIZE, as its size is counted in an int
+    (ENG-1288). This is defence in depth: KmipClient's requests are
+    serialized first, and the serializer refuses more than 100 MB. This
+    refusal and that of an empty request leave the connection open.
+
     NetClientOpenSSL sets SSL_OP_CLEANSE_PLAINTEXT (OpenSSL 3.0 and later):
     OpenSSL zeroes each decrypted TLS record in its read buffer once it has
     been read, and the buffer again when the connection is freed, so
