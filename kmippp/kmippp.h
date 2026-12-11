@@ -26,6 +26,7 @@ public:
 
   // Connects to the KMIP server and runs the TLS handshake. server_address
   // is a DNS name or an IP address; an IPv6 address may be in brackets.
+  // server_port is a decimal number from 1 to 65535.
   // verify_peer: the server certificate must chain to ca_cert_fn.
   // verify_hostname: the certificate must also match server_address (a DNS
   // name or an IP address); it requires verify_peer. Without it, any
