@@ -582,6 +582,64 @@ test_get_num_items_next_with_no_matches (TestTracker *tracker)
   return (result);
 }
 
+/* An Item Length with the top bit set (1.4 §9.1.1.3, 2.0 §10.1.3: a 32-bit
+   integer) is longer than the buffer, also once padded: no item is
+   counted. */
+int
+test_get_num_items_next_with_huge_length (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  static const uint8 lengths[][4] = { { 0x80, 0x00, 0x00, 0x00 }, { 0xFF, 0xFF, 0xFF, 0xF9 } };
+  for (size_t i = 0; i < ARRAY_LENGTH (lengths); i++)
+    {
+      uint8 encoding[24] = { 0x42, 0x00, 0x08, 0x01 };
+      memcpy (encoding + 4, lengths[i], 4);
+      struct kmip ctx = { 0 };
+      kmip_init (&ctx, encoding, ARRAY_LENGTH (encoding), KMIP_1_0);
+      size_t count = kmip_get_num_items_next (&ctx, KMIP_TAG_ATTRIBUTE);
+      int    moved = ctx.index != ctx.buffer;
+      kmip_destroy (&ctx);
+      if (count != 0 || moved)
+        {
+          printf ("length %02X%02X%02X%02X: got %zu items%s\n", lengths[i][0], lengths[i][1], lengths[i][2],
+                  lengths[i][3], count, moved ? ", index moved" : "");
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
+/* A Text or Byte String whose Item Length is above INT_MAX is refused:
+   with the padding, 0xFFFFFFF9 would wrap to 0 and pass the buffer check. */
+int
+test_decode_string_with_huge_length (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  for (int byte_string = 0; byte_string <= 1; byte_string++)
+    {
+      uint8 encoding[16] = { 0x42, 0x00, 0x00, byte_string ? 0x08 : 0x07, 0xFF, 0xFF, 0xFF, 0xF9 };
+      struct kmip ctx    = { 0 };
+      kmip_init (&ctx, encoding, ARRAY_LENGTH (encoding), KMIP_1_0);
+      TextString text   = { 0 };
+      ByteString bytes  = { 0 };
+      int        result = byte_string ? kmip_decode_byte_string (&ctx, KMIP_TAG_DEFAULT, &bytes)
+                                      : kmip_decode_text_string (&ctx, KMIP_TAG_DEFAULT, &text);
+      int        allocated = text.value != NULL || bytes.value != NULL;
+      kmip_free_text_string (&ctx, &text);
+      kmip_free_byte_string (&ctx, &bytes);
+      kmip_destroy (&ctx);
+      if (result != KMIP_INVALID_LENGTH || allocated)
+        {
+          printf ("%s: got %d%s\n", byte_string ? "Byte String" : "Text String", result,
+                  allocated ? ", value allocated" : "");
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
 int
 test_get_num_items_next_with_non_structures (TestTracker *tracker)
 {
@@ -2125,6 +2183,42 @@ test_decode_date_time (TestTracker *tracker)
   result     = report_decoding_test_result (tracker, &ctx, observed == expected, result, __func__);
   kmip_destroy (&ctx);
   return (result);
+}
+
+/* Values with the top bit set: KMIP 1.4 §9.1.1.4, 2.0 §10.1.2 encode Long
+   Integers and Date-Times as signed 64-bit numbers. */
+int
+test_decode_negative_long_values (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  static const struct
+  {
+    uint8 type;
+    uint8 value[8];
+    int64 expected;
+  } cases[] = {
+    { 0x03, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, -1 },
+    { 0x03, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, INT64_MIN },
+    { 0x09, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF6 }, -10 },
+  };
+  for (size_t i = 0; i < ARRAY_LENGTH (cases); i++)
+    {
+      uint8 encoding[16] = { 0x42, 0x00, 0x00, cases[i].type, 0x00, 0x00, 0x00, 0x08 };
+      memcpy (encoding + 8, cases[i].value, 8);
+      struct kmip ctx = { 0 };
+      kmip_init (&ctx, encoding, ARRAY_LENGTH (encoding), KMIP_1_0);
+      int64 observed = 0;
+      int   result   = cases[i].type == 0x03 ? kmip_decode_long (&ctx, KMIP_TAG_DEFAULT, &observed)
+                                             : kmip_decode_date_time (&ctx, KMIP_TAG_DEFAULT, &observed);
+      kmip_destroy (&ctx);
+      if (result != KMIP_OK || observed != cases[i].expected)
+        {
+          printf ("case %zu: got %d, value %lld\n", i, result, (long long)observed);
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
 }
 
 int
@@ -11288,6 +11382,8 @@ run_tests (void)
   test_get_num_items_next_with_mismatch_item (&tracker);
   test_get_num_items_next_with_no_matches (&tracker);
   test_get_num_items_next_with_non_structures (&tracker);
+  test_get_num_items_next_with_huge_length (&tracker);
+  test_decode_string_with_huge_length (&tracker);
 
   printf ("\n");
   test_decode_int8_be (&tracker);
@@ -11300,6 +11396,7 @@ run_tests (void)
   test_decode_text_string (&tracker);
   test_decode_byte_string (&tracker);
   test_decode_date_time (&tracker);
+  test_decode_negative_long_values (&tracker);
   test_decode_interval (&tracker);
   test_decode_name (&tracker);
   test_decode_attribute_application_specific_information (&tracker);

@@ -1543,15 +1543,16 @@ kmip_get_num_items_next (KMIP *ctx, enum tag t)
           ctx->index += 4;
 
           length = 0;
-          length |= ((int32)*ctx->index++ << 24);
-          length |= ((int32)*ctx->index++ << 16);
-          length |= ((int32)*ctx->index++ << 8);
-          length |= ((int32)*ctx->index++ << 0);
-          length += CALCULATE_PADDING (length);
+          length |= ((uint32)*ctx->index++ << 24);
+          length |= ((uint32)*ctx->index++ << 16);
+          length |= ((uint32)*ctx->index++ << 8);
+          length |= ((uint32)*ctx->index++ << 0);
+          /* In 64 bits: padding a length near 2^32 must not wrap to 0. */
+          uint64 padded = (uint64)length + CALCULATE_PADDING (length);
 
-          if ((ctx->size - (ctx->index - ctx->buffer)) >= length)
+          if ((uint64)(ctx->size - (ctx->index - ctx->buffer)) >= padded)
             {
-              ctx->index += length;
+              ctx->index += padded;
               count++;
             }
           else
@@ -12814,17 +12815,17 @@ kmip_decode_int64_be (KMIP *ctx, void *value)
 {
   CHECK_BUFFER_FULL (ctx, sizeof (int64));
 
-  int64 *i = (int64 *)value;
-
-  *i = 0;
-  *i |= ((int64)*ctx->index++ << 56);
-  *i |= ((int64)*ctx->index++ << 48);
-  *i |= ((int64)*ctx->index++ << 40);
-  *i |= ((int64)*ctx->index++ << 32);
-  *i |= ((int64)*ctx->index++ << 24);
-  *i |= ((int64)*ctx->index++ << 16);
-  *i |= ((int64)*ctx->index++ << 8);
-  *i |= ((int64)*ctx->index++ << 0);
+  /* Shift as unsigned: a signed left shift into bit 63 is undefined. */
+  uint64 u = 0;
+  u |= ((uint64)*ctx->index++ << 56);
+  u |= ((uint64)*ctx->index++ << 48);
+  u |= ((uint64)*ctx->index++ << 40);
+  u |= ((uint64)*ctx->index++ << 32);
+  u |= ((uint64)*ctx->index++ << 24);
+  u |= ((uint64)*ctx->index++ << 16);
+  u |= ((uint64)*ctx->index++ << 8);
+  u |= ((uint64)*ctx->index++ << 0);
+  memcpy (value, &u, sizeof (u));
 
   return (KMIP_OK);
 }
@@ -12947,7 +12948,12 @@ kmip_decode_text_string (KMIP *ctx, enum tag t, TextString *value)
   kmip_decode_int32_be (ctx, &tag_type);
   CHECK_TAG_TYPE (ctx, tag_type, t, KMIP_TYPE_TEXT_STRING);
 
-  kmip_decode_length (ctx, &length);
+  /* Above INT_MAX, length + padding could wrap to 0. */
+  int length_result = kmip_decode_length (ctx, &length);
+  if (length_result != KMIP_OK)
+    {
+      return (length_result);
+    }
   padding = CALCULATE_PADDING (length);
   CHECK_BUFFER_FULL (ctx, length + padding);
 
@@ -12982,7 +12988,12 @@ kmip_decode_byte_string (KMIP *ctx, enum tag t, ByteString *value)
   kmip_decode_int32_be (ctx, &tag_type);
   CHECK_TAG_TYPE (ctx, tag_type, t, KMIP_TYPE_BYTE_STRING);
 
-  kmip_decode_length (ctx, &length);
+  /* Above INT_MAX, length + padding could wrap to 0. */
+  int length_result = kmip_decode_length (ctx, &length);
+  if (length_result != KMIP_OK)
+    {
+      return (length_result);
+    }
   padding = CALCULATE_PADDING (length);
   CHECK_BUFFER_FULL (ctx, length + padding);
 

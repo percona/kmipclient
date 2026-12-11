@@ -164,6 +164,28 @@ parse_server_host (const std::string &host)
   return { ipv4 ? name : dns_name, name, ipv4 };
 }
 
+// Throws unless port is a decimal number from 1 to 65535, leading zeros
+// allowed. OpenSSL passes the port to getaddrinfo(), which also takes
+// service names and, on glibc, numbers above 65535.
+void
+check_server_port (const std::string &port)
+{
+  const std::string shown = "KMIP server port '" + std::string (port.c_str ()) + "'";
+  if (port.find ('\0') != std::string::npos)
+    {
+      throw core_error (shown + " contains a NUL byte");
+    }
+  const bool digits
+      = !port.empty () && std::all_of (port.begin (), port.end (), [] (unsigned char c) { return c >= '0' && c <= '9'; });
+  const std::size_t   first = digits ? port.find_first_not_of ('0') : std::string::npos;
+  const bool          short_enough = first != std::string::npos && port.size () - first <= 5;
+  const unsigned long value        = short_enough ? std::stoul (port.substr (first)) : 0;
+  if (value == 0 || value > 65535)
+    {
+      throw core_error (shown + " is not a number from 1 to 65535");
+    }
+}
+
 } // namespace
 
 namespace detail
@@ -192,6 +214,7 @@ context::context (std::string server_address, std::string server_port, std::stri
       throw core_error ("TLS hostname verification requires TLS peer verification");
     }
   const server_host host = parse_server_host (server_address);
+  check_server_port (server_port);
 
   // An error left in this thread's queue would be reported as ours.
   ERR_clear_error ();

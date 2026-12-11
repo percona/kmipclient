@@ -56,6 +56,15 @@ Unreleased
 * kmip_decode_int32_be() no longer shifts into the sign bit of an int.
 * A WITH_UBSAN CMake option builds with UndefinedBehaviorSanitizer; any
   finding aborts.
+* kmippp::context refuses a server_port that is not a decimal number from
+  1 to 65535. Before, OpenSSL passed it to getaddrinfo(), which took
+  service names and numbers above 65535 ("71232" connected to port 5696),
+  and anything after a NUL byte was dropped.
+* Long Integer and Date-Time values with the top bit set are decoded,
+  and Item Lengths counted, without a signed shift into the sign bit.
+  Counting items no longer counts one whose Item Length wraps to 0 when
+  padded, and a Text or Byte String with an Item Length above INT_MAX
+  returns KMIP_INVALID_LENGTH instead of passing the buffer check.
 
 0.3.3 - July 2025 
 ~~~~~~~~~~~~~~~~~~~~~~
