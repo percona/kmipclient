@@ -19,12 +19,22 @@
 #include <chrono>
 #include <cstdint>
 #include <gtest/gtest.h>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+#ifdef _WIN32
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+#else
+  #include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -229,6 +239,49 @@ namespace {
     element->serialize(buf);
     return buf.release();
   }
+
+  // Address space of more than INT_MAX bytes, reserved but never touched, so
+  // no memory is used.
+  class ReservedBytes {
+  public:
+    explicit ReservedBytes(size_t size) : size_(size) {
+#ifdef _WIN32
+      data_ = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS);
+#else
+      data_ = mmap(
+          nullptr,
+          size,
+          PROT_NONE,
+          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+          -1,
+          0
+      );
+      if (data_ == MAP_FAILED) {
+        data_ = nullptr;
+      }
+#endif
+    }
+    ~ReservedBytes() {
+      if (data_ != nullptr) {
+#ifdef _WIN32
+        VirtualFree(data_, 0, MEM_RELEASE);
+#else
+        munmap(data_, size_);
+#endif
+      }
+    }
+    ReservedBytes(const ReservedBytes &) = delete;
+    ReservedBytes &operator=(const ReservedBytes &) = delete;
+
+    [[nodiscard]] std::span<const uint8_t> span() const {
+      return {static_cast<const uint8_t *>(data_), size_};
+    }
+    [[nodiscard]] bool ok() const { return data_ != nullptr; }
+
+  private:
+    void *data_ = nullptr;
+    size_t size_;
+  };
 
 }  // namespace
 
@@ -436,6 +489,37 @@ TEST(IOUtilsTest, EmptyRequestIsRejectedBeforeReconnecting) {
       "Can not send empty KMIP request."
   ));
   EXPECT_EQ(nc.connect_calls, 0);
+}
+
+TEST(IOUtilsTest, RequestLargerThanIntMaxIsRejectedBeforeReconnecting) {
+  const ReservedBytes request(
+      static_cast<size_t>(std::numeric_limits<int>::max()) + 1
+  );
+  if (!request.ok()) {
+    GTEST_SKIP() << "cannot reserve more than INT_MAX bytes";
+  }
+  for (const bool connected : {false, true}) {
+    SCOPED_TRACE(connected ? "connected" : "not connected");
+    FakeNetClient nc;
+    if (connected) {
+      ASSERT_TRUE(nc.connect());
+    }
+    kmipclient::IOUtils io(nc);
+    kmipcore::secure_bytes response;
+    try {
+      io.do_exchange(request.span(), response, 1024);
+      ADD_FAILURE() << "not refused";
+    } catch (const kmipclient::KmipIOException &e) {
+      EXPECT_EQ(e.code().value(), kmipcore::KMIP_EXCEED_MAX_MESSAGE_SIZE);
+      EXPECT_TRUE(contains(
+          e.what(), "KMIP request of 2147483648 bytes is too large to send"
+      ));
+    }
+    EXPECT_EQ(nc.connect_calls, connected ? 1 : 0);
+    EXPECT_EQ(nc.send_calls, 0);
+    EXPECT_EQ(nc.close_calls, 0);
+    EXPECT_EQ(nc.is_connected(), connected);
+  }
 }
 
 TEST(IOUtilsTest, FailedReconnectEndsTheExchange) {
