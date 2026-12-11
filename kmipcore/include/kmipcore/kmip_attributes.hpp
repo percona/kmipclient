@@ -106,7 +106,7 @@ namespace kmipcore {
     /** @brief Sets the object lifecycle state. */
     Attributes &set_state(state st) noexcept;
     /** @brief Sets the Name Type of the current "Name" attribute; does
-     * nothing when no "Name" is set. */
+     * nothing when no string "Name" is set. */
     Attributes &set_name_type(kmipcore::name_type type) noexcept;
 
     // -------------------------------------------------------------------------

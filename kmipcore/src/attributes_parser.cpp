@@ -62,13 +62,14 @@ namespace kmipcore {
       }
       result.set(KMIP_ATTR_NAME_NAME, name_value->toString());
       // A Name Type that is not an Enumeration, or not a value the spec
-      // defines (1.4 §9.1.3.2.11, 2.0 §11.31), is left unknown, so that the
-      // object can still be read.
+      // defines or an extension (8XXXXXXX; 1.4 §9.1.3.2.11 Table 299, 2.0
+      // §11.31 Table 428), is left unknown, so that the object can still be
+      // read.
       const auto name_type = name.getChild(tag::KMIP_TAG_NAME_TYPE);
       if (name_type && name_type->type == type::KMIP_TYPE_ENUMERATION) {
-        const auto value = static_cast<uint32_t>(name_type->toEnum());
+        const auto value = name_type->toEnum();
         if (value == KMIP_NAME_UNINTERPRETED_TEXT_STRING ||
-            value == KMIP_NAME_URI || (value & 0x80000000u) != 0) {
+            value == KMIP_NAME_URI || is_enumeration_extension(value)) {
           result.set_name_type(static_cast<kmipcore::name_type>(value));
         }
       }
