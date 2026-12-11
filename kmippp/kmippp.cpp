@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #endif
 
+#include "connect_address.hpp"
 #include "core_error.hpp"
 #include "kmip.h"
 #include "kmip_bio.h"
@@ -165,6 +166,24 @@ parse_server_host (const std::string &host)
 
 } // namespace
 
+namespace detail
+{
+
+void
+set_connect_address (BIO *bio, const std::string &address, const std::string &port)
+{
+  if (BIO_set_conn_hostname (bio, address.c_str ()) != 1)
+    {
+      core_error::raise_with_error_string ("BIO_set_conn_hostname failed for '" + address + "'");
+    }
+  if (BIO_set_conn_port (bio, port.c_str ()) != 1)
+    {
+      core_error::raise_with_error_string ("BIO_set_conn_port failed for '" + port + "'");
+    }
+}
+
+} // namespace detail
+
 context::context (std::string server_address, std::string server_port, std::string client_cert_fn,
                   std::string client_key_fn, std::string ca_cert_fn, bool verify_peer, bool verify_hostname)
 {
@@ -219,8 +238,7 @@ context::context (std::string server_address, std::string server_port, std::stri
         }
     }
 
-  BIO_set_conn_hostname (bio.get (), host.address.c_str ());
-  BIO_set_conn_port (bio.get (), server_port.c_str ());
+  detail::set_connect_address (bio.get (), host.address, server_port);
   if (BIO_do_connect (bio.get ()) != 1)
     {
       std::string message       = "BIO_do_connect failed";
