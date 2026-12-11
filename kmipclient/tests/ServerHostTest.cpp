@@ -106,6 +106,7 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
       {"::1%a]", invalid("::1%a]")},
       {"[::1%a\rb]", invalid("[::1%a\rb]")},
       {"[::1%a\x1b[2J]", invalid("[::1%a\x1b[2J]")},
+      {"[::1%a\177b]", invalid("[::1%a\177b]")},  // DEL
       {"fe80::1%eth0:5696", invalid("fe80::1%eth0:5696")},
       {"[fe80::1%eth0:5696]", invalid("[fe80::1%eth0:5696]")},
       // OpenSSL 1.1.1 and 3.0 parse these as IPv6 addresses.
@@ -162,7 +163,8 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
         "0xserver",
         "[fe80::1%kmip+lan]",
         "[::1%eth#1]",
-        "fe80::1%kmip+lan"}) {
+        "fe80::1%kmip+lan",
+        "[fe80::1%wlan\xc3\xa9]"}) {  // UTF-8 "wlané"
     expect_refused(host, "Loading client certificate failed", [&] {
       NetClientOpenSSL client(
           host, "1", "no-cert.pem", "no-key.pem", "no-ca.pem", 2000

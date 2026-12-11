@@ -1,7 +1,7 @@
 Unreleased
 
     NetClientOpenSSL accepts any IPv6 zone ID that is not empty and has no
-    '/', ']', ':', space or control character, such as
+    '/', ']', ':', ASCII space or ASCII control character, such as
     "[fe80::1%kmip+lan]". Zone IDs were checked as host names, so interface
     names with other characters were refused (ENG-1287).
 
