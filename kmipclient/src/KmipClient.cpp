@@ -28,6 +28,10 @@ namespace kmipclient {
 
   namespace {
 
+    // The name_kind of a search by group, which sends no Name.
+    constexpr auto GROUP_SEARCH =
+        kmipcore::name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING;
+
     // An identifier, shortened and made printable for an error message.
     std::string quoted_id(const std::string &id) {
       constexpr std::size_t max_shown = 64;
@@ -1061,7 +1065,8 @@ namespace kmipclient {
             offset,
             probe_page_size,
             &located_items,
-            kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE
+            kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE,
+            GROUP_SEARCH
         );
         if (page.empty()) {
           break;
@@ -1092,7 +1097,7 @@ namespace kmipclient {
   std::vector<std::string> KmipClient::op_locate_by_group(
       const std::string &group, object_type o_type, std::size_t max_ids
   ) const {
-    return locate_all(true, group, o_type, max_ids).ids;
+    return locate_all(true, group, o_type, max_ids, GROUP_SEARCH).ids;
   }
 
   std::vector<std::string> KmipClient::op_locate_page_by_group(
@@ -1109,7 +1114,8 @@ namespace kmipclient {
         offset,
         page_size,
         located_items,
-        kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE
+        kmipcore::RequestMessage::DEFAULT_MAX_RESPONSE_SIZE,
+        GROUP_SEARCH
     );
   }
 
@@ -1174,7 +1180,7 @@ namespace kmipclient {
       return {};
     }
 
-    auto outcome = locate_all(true, "", o_type, max_ids);
+    auto outcome = locate_all(true, "", o_type, max_ids, GROUP_SEARCH);
     if (outcome.ids.size() >= max_ids || outcome.confirmed_complete) {
       return std::move(outcome.ids);
     }

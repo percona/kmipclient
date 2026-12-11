@@ -249,8 +249,7 @@ namespace kmipcore {
     return *this;
   }
 
-  Attributes &Attributes::set_name_type(kmipcore::name_type type) noexcept {
-    // "Name" fits the small-string buffer: the lookup does not allocate.
+  Attributes &Attributes::set_name_type(kmipcore::name_type type) {
     const auto it = generic_.find(std::string(KMIP_ATTR_NAME_NAME));
     if (it != generic_.end() &&
         std::holds_alternative<std::string>(it->second)) {
