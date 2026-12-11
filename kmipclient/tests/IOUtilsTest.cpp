@@ -248,14 +248,11 @@ namespace {
 #ifdef _WIN32
       data_ = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS);
 #else
-      data_ = mmap(
-          nullptr,
-          size,
-          PROT_NONE,
-          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-          -1,
-          0
-      );
+      int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  #ifdef MAP_NORESERVE  // not on FreeBSD
+      flags |= MAP_NORESERVE;
+  #endif
+      data_ = mmap(nullptr, size, PROT_NONE, flags, -1, 0);
       if (data_ == MAP_FAILED) {
         data_ = nullptr;
       }
@@ -479,47 +476,94 @@ TEST(IOUtilsTest, LastBytesAfterTheDeadlineAreRejected) {
   EXPECT_FALSE(nc.is_connected());
 }
 
-TEST(IOUtilsTest, EmptyRequestIsRejectedBeforeReconnecting) {
-  FakeNetClient nc;  // not connected
-  nc.connect_result = false;
-  kmipclient::IOUtils io(nc);
-
-  EXPECT_TRUE(contains(
-      exchange_error(io, std::vector<uint8_t>{}),
-      "Can not send empty KMIP request."
-  ));
-  EXPECT_EQ(nc.connect_calls, 0);
-}
-
-TEST(IOUtilsTest, RequestLargerThanIntMaxIsRejectedBeforeReconnecting) {
-  const ReservedBytes request(
+// An empty request and one larger than INT_MAX bytes are refused before
+// connecting, and an open connection stays open.
+TEST(IOUtilsTest, RefusedRequestLeavesTheConnectionAsItIs) {
+  const ReservedBytes huge(
       static_cast<size_t>(std::numeric_limits<int>::max()) + 1
   );
-  if (!request.ok()) {
+  if (!huge.ok()) {
     GTEST_SKIP() << "cannot reserve more than INT_MAX bytes";
   }
-  for (const bool connected : {false, true}) {
-    SCOPED_TRACE(connected ? "connected" : "not connected");
-    FakeNetClient nc;
-    if (connected) {
-      ASSERT_TRUE(nc.connect());
+  const struct {
+    const char *name;
+    std::span<const uint8_t> request;
+    int code;
+    const char *error;
+  } cases[] = {
+      {"empty",
+       {},
+       kmipcore::KMIP_IO_FAILURE,
+       "Can not send empty KMIP request."},
+      {"INT_MAX + 1 bytes",
+       huge.span(),
+       kmipcore::KMIP_EXCEED_MAX_MESSAGE_SIZE,
+       "KMIP request of 2147483648 bytes is too large to send"},
+  };
+  for (const auto &c : cases) {
+    for (const bool connected : {false, true}) {
+      SCOPED_TRACE(
+          std::string(c.name) + (connected ? ", connected" : ", not connected")
+      );
+      FakeNetClient nc;
+      if (connected) {
+        ASSERT_TRUE(nc.connect());
+      }
+      kmipclient::IOUtils io(nc);
+      kmipcore::secure_bytes response;
+      try {
+        io.do_exchange(c.request, response, 1024);
+        ADD_FAILURE() << "not refused";
+      } catch (const kmipclient::KmipIOException &e) {
+        EXPECT_EQ(e.code().value(), c.code);
+        EXPECT_TRUE(contains(e.what(), c.error)) << e.what();
+      }
+      EXPECT_EQ(nc.connect_calls, connected ? 1 : 0);
+      EXPECT_EQ(nc.send_calls, 0);
+      EXPECT_EQ(nc.close_calls, 0);
+      EXPECT_EQ(nc.is_connected(), connected);
     }
-    kmipclient::IOUtils io(nc);
-    kmipcore::secure_bytes response;
-    try {
-      io.do_exchange(request.span(), response, 1024);
-      ADD_FAILURE() << "not refused";
-    } catch (const kmipclient::KmipIOException &e) {
-      EXPECT_EQ(e.code().value(), kmipcore::KMIP_EXCEED_MAX_MESSAGE_SIZE);
-      EXPECT_TRUE(contains(
-          e.what(), "KMIP request of 2147483648 bytes is too large to send"
-      ));
-    }
-    EXPECT_EQ(nc.connect_calls, connected ? 1 : 0);
-    EXPECT_EQ(nc.send_calls, 0);
-    EXPECT_EQ(nc.close_calls, 0);
-    EXPECT_EQ(nc.is_connected(), connected);
   }
+}
+
+// A request of exactly INT_MAX bytes is sent. The transport counts the
+// bytes without reading them, as the reserved pages cannot be read.
+TEST(IOUtilsTest, RequestOfIntMaxBytesIsSent) {
+  class CountingNetClient final : public kmipclient::NetClient {
+  public:
+    CountingNetClient()
+      : NetClient("host", "5696", "c.pem", "c.key", "ca.pem", 1000) {}
+    bool connect() override {
+      m_isConnected = true;
+      return true;
+    }
+    void close() override { m_isConnected = false; }
+    int send(std::span<const std::uint8_t> data) override {
+      bytes_sent += data.size();
+      return static_cast<int>(data.size());
+    }
+    int recv(std::span<std::uint8_t>) override { return 0; }
+    size_t bytes_sent = 0;
+  };
+
+  const ReservedBytes request(
+      static_cast<size_t>(std::numeric_limits<int>::max())
+  );
+  if (!request.ok()) {
+    GTEST_SKIP() << "cannot reserve INT_MAX bytes";
+  }
+  CountingNetClient nc;
+  kmipclient::IOUtils io(nc);
+  kmipcore::secure_bytes response;
+  try {
+    io.do_exchange(request.span(), response, 1024);
+    ADD_FAILURE() << "no reply was given, the exchange must fail";
+  } catch (const kmipclient::KmipIOException &e) {
+    // The reply is missing; the request was not refused.
+    EXPECT_NE(e.code().value(), kmipcore::KMIP_EXCEED_MAX_MESSAGE_SIZE)
+        << e.what();
+  }
+  EXPECT_EQ(nc.bytes_sent, request.span().size());
 }
 
 TEST(IOUtilsTest, FailedReconnectEndsTheExchange) {
