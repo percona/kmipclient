@@ -138,6 +138,16 @@ Unreleased
     OpenSSL 1.1.1 a DNS name such as "10.0.0.1.example" was checked as
     the IP address 10.0.0.1.
 
+    NetClientOpenSSL no longer raises SIGPIPE when OpenSSL writes to a
+    connection the server has closed, which ended a process that does not
+    ignore SIGPIPE; the write fails and the exchange throws
+    KmipIOException. Where SO_NOSIGPIPE exists (macOS), connect() sets it
+    on the socket before the TLS handshake. Elsewhere on POSIX, connect(),
+    send(), recv() and close() block SIGPIPE in the calling thread while
+    they run, unless it is blocked there already, and then discard a
+    SIGPIPE raised meanwhile, also one sent to the process. The signal
+    disposition is not changed.
+
 Oct, 2026 Version 0.4.0
 
     Key reading, writing and generation moved out of the Key classes into the

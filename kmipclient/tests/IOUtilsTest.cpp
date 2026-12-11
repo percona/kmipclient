@@ -7,6 +7,7 @@
 
 #include "../src/IOUtils.hpp"
 
+#include "TlsTestServer.hpp"
 #include "kmipclient/Kmip.hpp"
 #include "kmipclient/KmipIOException.hpp"
 #include "kmipclient/NetClientOpenSSL.hpp"
@@ -16,15 +17,31 @@
 #include "kmipcore/serialization_buffer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <future>
 #include <gtest/gtest.h>
+#include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+#ifndef _WIN32
+  #include <arpa/inet.h>
+  #include <csignal>
+  #include <netinet/in.h>
+  #include <openssl/ssl.h>
+  #include <poll.h>
+  #include <pthread.h>
+  #include <sys/socket.h>
+#endif
 
 namespace {
 
@@ -576,3 +593,470 @@ TEST(NetClientOpenSSLTest, TlsVerificationSettingsAreStoredOnTransport) {
   EXPECT_TRUE(options.peer_verification);
   EXPECT_FALSE(options.hostname_verification);
 }
+
+#ifndef _WIN32
+
+namespace {
+
+  using kmipclient::NetClientOpenSSL;
+  using kmipclient::test::TempDir;
+  using kmipclient::test::TestCert;
+
+  void set_sigpipe_blocked(bool blocked) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    pthread_sigmask(blocked ? SIG_BLOCK : SIG_UNBLOCK, &set, nullptr);
+  }
+
+  // Makes a test server whose threads, which inherit this thread's mask,
+  // block SIGPIPE: only the client's writes are under test, and the server
+  // writes too, also in SSL_accept() (session tickets). SIGPIPE is at its
+  // default action afterwards: TlsTestServer ignores it while it exists and
+  // then restores what it found.
+  template<typename Server, typename... Args>
+  std::unique_ptr<Server> start_server(Args &&...args) {
+    std::signal(SIGPIPE, SIG_DFL);
+    sigset_t set;
+    sigset_t old_mask;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &set, &old_mask);
+    auto server = std::make_unique<Server>(std::forward<Args>(args)...);
+    pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+    std::signal(SIGPIPE, SIG_DFL);
+    return server;
+  }
+
+  // TlsTestServer handlers. Both end the connection without close_notify.
+  void close_at_once(SSL *ssl) {
+    SSL_set_quiet_shutdown(ssl, 1);
+  }
+
+  // Resets the connection once the request has arrived, without reading
+  // it. The client's read then fails, and its next write is close_notify.
+  void reset_on_request(SSL *ssl) {
+    pollfd request{SSL_get_fd(ssl), POLLIN, 0};
+    (void) ::poll(&request, 1, 5000);
+    struct linger reset{};
+    reset.l_onoff = 1;
+    reset.l_linger = 0;
+    setsockopt(SSL_get_fd(ssl), SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+    SSL_set_quiet_shutdown(ssl, 1);
+  }
+
+  std::atomic<bool> key_update_sent{false};
+
+  // Reads the 100-byte request, sends a KeyUpdate that asks for one back
+  // (TLS 1.3 only) and a byte of data, and resets the connection.
+  void reset_after_key_update(SSL *ssl) {
+    std::vector<std::uint8_t> request(100);
+    for (size_t got = 0, n = 0; got < request.size(); got += n) {
+      if (SSL_read_ex(ssl, request.data() + got, request.size() - got, &n) !=
+          1) {
+        break;
+      }
+    }
+    const std::uint8_t byte = 0x42;
+    key_update_sent = SSL_key_update(ssl, SSL_KEY_UPDATE_REQUESTED) == 1 &&
+                      SSL_write(ssl, &byte, 1) == 1;
+    struct linger reset{};
+    reset.l_onoff = 1;
+    reset.l_linger = 0;
+    setsockopt(SSL_get_fd(ssl), SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+    SSL_set_quiet_shutdown(ssl, 1);
+  }
+
+  // A TLS 1.2 server for one connection: it sends its first handshake
+  // flight and closes the connection without reading the client's reply.
+  // (TlsTestServer completes the handshake.)
+  class Tls12ServerClosingInHandshake {
+  public:
+    explicit Tls12ServerClosingInHandshake(const TestCert &cert)
+      : ctx_(SSL_CTX_new(TLS_server_method()), SSL_CTX_free) {
+      if (!ctx_ ||
+          SSL_CTX_set_max_proto_version(ctx_.get(), TLS1_2_VERSION) != 1 ||
+          SSL_CTX_use_certificate_file(
+              ctx_.get(), cert.cert().c_str(), SSL_FILETYPE_PEM
+          ) != 1 ||
+          SSL_CTX_use_PrivateKey_file(
+              ctx_.get(), cert.key().c_str(), SSL_FILETYPE_PEM
+          ) != 1) {
+        throw std::runtime_error("server SSL_CTX setup failed");
+      }
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      socklen_t addr_len = sizeof(addr);
+      if (!listener_.valid() ||
+          ::bind(
+              listener_.get(), reinterpret_cast<sockaddr *>(&addr), addr_len
+          ) != 0 ||
+          ::listen(listener_.get(), 1) != 0 ||
+          ::getsockname(
+              listener_.get(), reinterpret_cast<sockaddr *>(&addr), &addr_len
+          ) != 0) {
+        throw std::runtime_error("server socket setup failed");
+      }
+      port_ = ntohs(addr.sin_port);
+      thread_ = std::thread([this] { serve(); });
+    }
+    ~Tls12ServerClosingInHandshake() {
+      if (thread_.joinable()) {
+        thread_.join();
+      }
+    }
+    Tls12ServerClosingInHandshake(const Tls12ServerClosingInHandshake &) =
+        delete;
+    Tls12ServerClosingInHandshake &
+        operator=(const Tls12ServerClosingInHandshake &) = delete;
+
+    [[nodiscard]] std::string port() const { return std::to_string(port_); }
+
+    // Waits for the connection to end; returns whether the flight was sent.
+    bool flight_sent() {
+      thread_.join();
+      return flight_sent_;
+    }
+
+  private:
+    void serve() {
+      pollfd ready{listener_.get(), POLLIN, 0};
+      if (::poll(&ready, 1, 5000) != 1) {
+        return;
+      }
+      const kmipclient::test::Socket conn(
+          ::accept(listener_.get(), nullptr, nullptr)
+      );
+      if (!conn.valid() || !kmipclient::test::set_read_timeout(
+                               conn.get(), std::chrono::seconds(5)
+                           )) {
+        return;
+      }
+  #ifdef SO_NOSIGPIPE
+      const int on = 1;  // macOS raises SIGPIPE in the process
+      setsockopt(conn.get(), SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+  #endif
+      const std::string flight = first_flight(conn.get());
+      flight_sent_ = !flight.empty() &&
+                     ::send(conn.get(), flight.data(), flight.size(), 0) ==
+                         static_cast<ssize_t>(flight.size());
+    }  // closes the connection at once: before the client replies
+
+    // Reads the ClientHello from conn and returns the server's reply to it.
+    // The TLS runs over memory BIOs, so that the server reads only what it
+    // needs for the flight, never the client's reply.
+    std::string first_flight(int conn) {
+      const std::unique_ptr<SSL, decltype(&SSL_free)> ssl(
+          SSL_new(ctx_.get()), SSL_free
+      );
+      BIO *in = BIO_new(BIO_s_mem());
+      BIO *out = BIO_new(BIO_s_mem());
+      if (!ssl || !in || !out) {
+        BIO_free(in);
+        BIO_free(out);
+        return {};
+      }
+      SSL_set_bio(ssl.get(), in, out);  // ssl owns them from here
+      SSL_set_accept_state(ssl.get());
+      std::vector<char> buf(16384);
+      while (BIO_ctrl_pending(out) == 0) {
+        const auto n = ::recv(conn, buf.data(), buf.size(), 0);
+        if (n <= 0 || BIO_write(in, buf.data(), static_cast<int>(n)) != n) {
+          return {};
+        }
+        const int ret = SSL_do_handshake(ssl.get());
+        if (ret <= 0 && SSL_get_error(ssl.get(), ret) != SSL_ERROR_WANT_READ) {
+          return {};
+        }
+      }
+      std::string flight(BIO_ctrl_pending(out), '\0');
+      if (BIO_read(out, flight.data(), static_cast<int>(flight.size())) <= 0) {
+        return {};
+      }
+      return flight;
+    }
+
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx_;
+    kmipclient::test::Socket listener_{::socket(AF_INET, SOCK_STREAM, 0)};
+    unsigned short port_ = 0;
+    bool flight_sent_ = false;
+    std::thread thread_;
+  };
+
+  // Runs io on a client connected to a TlsTestServer that runs handler.
+  bool with_test_server(
+      void (*handler)(SSL *), const std::function<bool(NetClientOpenSSL &)> &io
+  ) {
+    TempDir dir;
+    TestCert cert(dir, "server", "IP:127.0.0.1");
+    const auto server =
+        start_server<kmipclient::test::TlsTestServer>(cert, handler);
+    NetClientOpenSSL client(
+        "127.0.0.1", server->port(), cert.cert(), cert.key(), cert.cert(), 2000
+    );
+    client.connect();
+    return io(client);
+  }
+
+  // Runs io every 10 ms, up to 2 s, until it has failed three times: the
+  // call after the first failed one is the one that writes to the closed
+  // connection. Returns whether it failed.
+  bool until_failed(const std::function<bool()> &io) {
+    int failed = 0;
+    for (int i = 0; i < 200 && failed < 3; ++i) {
+      if (!io()) {
+        ++failed;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return failed > 0;
+  }
+
+  // Runs run() while another thread leaves SIGPIPE unblocked, so that a
+  // SIGPIPE sent to the process (as macOS does) and not to the writing
+  // thread ends the process too. Returns the exit status for EXPECT_EXIT:
+  // 0, 1 when run() reported no failure, 2 when SIGPIPE was left blocked.
+  int exit_status(const std::function<bool()> &run) {
+    set_sigpipe_blocked(false);  // in case the test process inherited it
+    std::promise<void> done;
+    std::thread unblocked([finished = done.get_future()] { finished.wait(); });
+    const bool reported = run();
+    done.set_value();
+    unblocked.join();
+    sigset_t mask;
+    pthread_sigmask(SIG_SETMASK, nullptr, &mask);
+    if (sigismember(&mask, SIGPIPE) == 1) {
+      return 2;
+    }
+    return reported ? 0 : 1;
+  }
+
+  // Whether a TLS 1.2 handshake with the test certificate succeeds, in
+  // memory: the OpenSSL configuration can rule it out (MinProtocol,
+  // Protocol, CipherString).
+  bool tls12_negotiated() {
+    TempDir dir;
+    TestCert cert(dir, "server", "IP:127.0.0.1");
+    using Ctx = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Ssl = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    const Ctx server_ctx(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    const Ctx client_ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    if (!server_ctx || !client_ctx ||
+        SSL_CTX_set_max_proto_version(server_ctx.get(), TLS1_2_VERSION) != 1 ||
+        SSL_CTX_use_certificate_file(
+            server_ctx.get(), cert.cert().c_str(), SSL_FILETYPE_PEM
+        ) != 1 ||
+        SSL_CTX_use_PrivateKey_file(
+            server_ctx.get(), cert.key().c_str(), SSL_FILETYPE_PEM
+        ) != 1) {
+      return false;
+    }
+    const Ssl server(SSL_new(server_ctx.get()), SSL_free);
+    const Ssl client(SSL_new(client_ctx.get()), SSL_free);
+    BIO *server_bio = nullptr;
+    BIO *client_bio = nullptr;
+    if (!server || !client ||
+        BIO_new_bio_pair(&server_bio, 0, &client_bio, 0) != 1) {
+      return false;
+    }
+    SSL_set_bio(server.get(), server_bio, server_bio);
+    SSL_set_bio(client.get(), client_bio, client_bio);
+    SSL_set_accept_state(server.get());
+    SSL_set_connect_state(client.get());
+    const auto waiting = [](SSL *ssl, int ret) {
+      return ret == 1 || SSL_get_error(ssl, ret) == SSL_ERROR_WANT_READ;
+    };
+    for (int i = 0; i < 10; ++i) {
+      const int c = SSL_do_handshake(client.get());
+      const int s = SSL_do_handshake(server.get());
+      if (c == 1 && s == 1) {
+        return SSL_version(client.get()) == TLS1_2_VERSION;
+      }
+      if (!waiting(client.get(), c) || !waiting(server.get(), s)) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  // The version TlsTestServer and NetClientOpenSSL negotiate, which an
+  // OpenSSL configuration (MaxProtocol) can cap; 0 if the server did not
+  // finish its handshake.
+  int negotiated_version() {
+    TempDir dir;
+    TestCert cert(dir, "server", "IP:127.0.0.1");
+    std::atomic<int> version{0};
+    {
+      kmipclient::test::TlsTestServer server(cert, [&](SSL *ssl) {
+        version = SSL_version(ssl);
+      });
+      NetClientOpenSSL client(
+          "127.0.0.1", server.port(), cert.cert(), cert.key(), cert.cert(), 2000
+      );
+      client.connect();
+      // With TLS 1.3 the client is done before the server's SSL_accept()
+      // returns; closing now could make it fail.
+      if (!server.wait_for_completed(1)) {
+        return 0;
+      }
+      client.close();
+    }
+    return version;
+  }
+
+}  // namespace
+
+// OpenSSL's writes to a connection the peer has closed must not raise
+// SIGPIPE, whose default action ends the process. Each case makes OpenSSL
+// write after the connection was closed or reset, in send() or close()
+// (connect() and recv(): the next tests), and must report a failure. Each
+// runs in a child process, as it needs that default action.
+TEST(NetClientOpenSSLTest, PeerCloseDoesNotRaiseSigpipe) {
+  const std::vector<std::uint8_t> request(100, 0x42);
+  const auto send = [&](NetClientOpenSSL &client) {
+    return client.send(request) > 0;
+  };
+  const struct {
+    const char *name;
+    std::function<bool()> run;
+  } cases[] = {
+      {"send",
+       [&] {
+         return with_test_server(close_at_once, [&](NetClientOpenSSL &client) {
+           return until_failed([&] { return send(client); });
+         });
+       }},
+      // The exchange fails and closes the connection.
+      {"close", [&] {
+         return with_test_server(
+             reset_on_request, [&](NetClientOpenSSL &client) {
+               kmipclient::IOUtils io(client);
+               kmipcore::secure_bytes response;
+               try {
+                 io.do_exchange(request, response, 1024);
+               } catch (const kmipclient::KmipIOException &) {
+                 return true;
+               }
+               return false;
+             }
+         );
+       }},
+  };
+  for (const auto &c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_EXIT(std::exit(exit_status(c.run)), testing::ExitedWithCode(0), "");
+  }
+}
+
+// The same for connect(): the client's Finished gets the connection reset,
+// then reading gets EOF and OpenSSL sends an alert.
+TEST(NetClientOpenSSLTest, HandshakeAfterPeerCloseDoesNotRaiseSigpipe) {
+  if (!tls12_negotiated()) {
+    GTEST_SKIP() << "the OpenSSL configuration does not allow TLS 1.2, "
+                    "which the test server needs";
+  }
+  EXPECT_EXIT(
+      std::exit(exit_status([] {
+        TempDir dir;
+        TestCert cert(dir, "server", "IP:127.0.0.1");
+        const auto server = start_server<Tls12ServerClosingInHandshake>(cert);
+        NetClientOpenSSL client(
+            "127.0.0.1",
+            server->port(),
+            cert.cert(),
+            cert.key(),
+            cert.cert(),
+            2000
+        );
+        bool reported = false;
+        try {
+          client.connect();
+        } catch (const kmipclient::KmipIOException &) {
+          reported = true;
+        }
+        return reported && server->flight_sent();
+      })),
+      testing::ExitedWithCode(0),
+      ""
+  );
+}
+
+// The same for recv(): OpenSSL answers a TLS 1.3 KeyUpdate from it.
+TEST(NetClientOpenSSLTest, KeyUpdateAfterPeerResetDoesNotRaiseSigpipe) {
+  const int version = negotiated_version();
+  ASSERT_NE(version, 0) << "the server did not finish the probe handshake";
+  if (version != TLS1_3_VERSION) {
+    GTEST_SKIP() << "TLS 1.3 was not negotiated (the OpenSSL configuration "
+                    "may cap the version); a KeyUpdate needs it";
+  }
+  EXPECT_EXIT(
+      std::exit(exit_status([] {
+        return with_test_server(
+            reset_after_key_update, [](NetClientOpenSSL &client) {
+              const std::vector<std::uint8_t> request(100, 0x42);
+              std::vector<std::uint8_t> buf(16);
+              return client.send(request) > 0 &&
+                     until_failed([&] { return client.recv(buf) > 0; }) &&
+                     key_update_sent;
+            }
+        );
+      })),
+      testing::ExitedWithCode(0),
+      ""
+  );
+}
+
+  #ifndef SO_NOSIGPIPE
+// A caller that blocks SIGPIPE itself gets the signal as before: the client
+// leaves the mask alone and does not discard the pending SIGPIPE.
+TEST(NetClientOpenSSLTest, SigpipeBlockedByCallerIsLeftPending) {
+  EXPECT_EXIT(
+      {
+        set_sigpipe_blocked(true);
+        const bool reported =
+            with_test_server(close_at_once, [](NetClientOpenSSL &client) {
+              const std::vector<std::uint8_t> request(100, 0x42);
+              return until_failed([&] { return client.send(request) > 0; });
+            });
+        sigset_t pending;
+        sigpending(&pending);
+        std::exit(reported && sigismember(&pending, SIGPIPE) == 1 ? 0 : 1);
+      },
+      testing::ExitedWithCode(0),
+      ""
+  );
+}
+
+// A thread whose deferred cancellation is pending when it calls close() is
+// cancelled at its next cancellation point, not inside close(): the guard's
+// cleanup runs in a noexcept destructor. close() of a client that never
+// connected has no other cancellation point.
+TEST(NetClientOpenSSLTest, PendingCancellationIsNotActedOnInClose) {
+  EXPECT_EXIT(
+      {
+        set_sigpipe_blocked(false);  // in case the test process inherited it
+        pthread_t thread;
+        pthread_create(
+            &thread,
+            nullptr,
+            [](void *) -> void * {
+              NetClientOpenSSL client("127.0.0.1", "1", "", "", "", 2000);
+              pthread_cancel(pthread_self());
+              client.close();
+              pthread_testcancel();
+              return nullptr;
+            },
+            nullptr
+        );
+        void *result = nullptr;
+        pthread_join(thread, &result);
+        std::exit(result == PTHREAD_CANCELED ? 0 : 1);
+      },
+      testing::ExitedWithCode(0),
+      ""
+  );
+}
+  #endif
+
+#endif
