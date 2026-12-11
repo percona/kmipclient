@@ -100,6 +100,14 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
       {"kms.example%1", invalid("kms.example%1")},
       {"[::1%]", invalid("[::1%]")},
       {"[::1%a b]", invalid("[::1%a b]")},
+      {"[::1%a\tb]", invalid("[::1%a\tb]")},
+      {"[::1%a/b]", invalid("[::1%a/b]")},
+      {"[::1%a]b]", invalid("[::1%a]b]")},
+      {"::1%a]", invalid("::1%a]")},
+      {"[::1%a\rb]", invalid("[::1%a\rb]")},
+      {"[::1%a\x1b[2J]", invalid("[::1%a\x1b[2J]")},
+      {"fe80::1%eth0:5696", invalid("fe80::1%eth0:5696")},
+      {"[fe80::1%eth0:5696]", invalid("[fe80::1%eth0:5696]")},
       // OpenSSL 1.1.1 and 3.0 parse these as IPv6 addresses.
       {"::ffff:127.0.0.1 ", invalid("::ffff:127.0.0.1 ")},
       {"::ffff:+127.+0.+0.+1", invalid("::ffff:+127.+0.+0.+1")},
@@ -151,7 +159,10 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
         "localhost",
         "kms_1.example",
         "10.0.0.1.example",
-        "0xserver"}) {
+        "0xserver",
+        "[fe80::1%kmip+lan]",
+        "[::1%eth#1]",
+        "fe80::1%kmip+lan"}) {
     expect_refused(host, "Loading client certificate failed", [&] {
       NetClientOpenSSL client(
           host, "1", "no-cert.pem", "no-key.pem", "no-ca.pem", 2000
