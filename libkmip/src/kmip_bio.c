@@ -2594,25 +2594,6 @@ kmip_bio_revoke (BIO *bio, char *id, int id_size, char *message, int message_siz
   /* Decode the response message and retrieve the operation result status. */
   ResponseMessage resp_m        = { 0 };
   int             decode_result = kmip_decode_response_message (&ctx, &resp_m);
-  while (decode_result == KMIP_ERROR_BUFFER_FULL)
-    {
-      kmip_reset (&ctx);
-      ctx.free_func (ctx.state, encoding);
-
-      buffer_blocks += 1;
-      buffer_total_size = buffer_blocks * buffer_block_size;
-
-      encoding = ctx.calloc_func (ctx.state, buffer_blocks, buffer_block_size);
-      if (encoding == NULL)
-        {
-          kmip_set_buffer (&ctx, NULL, 0);
-          kmip_destroy (&ctx);
-          return (KMIP_MEMORY_ALLOC_FAILED);
-        }
-
-      kmip_set_buffer (&ctx, encoding, buffer_total_size);
-      decode_result = kmip_decode_response_message (&ctx, &resp_m);
-    }
   if (decode_result != KMIP_OK)
     {
       kmip_free_response_message (&ctx, &resp_m);
@@ -3020,10 +3001,12 @@ kmip_bio_get_secret (BIO *bio, char *id, int id_size, char **key, int *key_size)
 
   kmip_set_buffer (&ctx, NULL, 0);
   uint8 *extended = ctx.realloc_func (ctx.state, encoding, buffer_total_size + length);
-  if (encoding != extended)
+  if (extended == NULL)
     {
-      encoding = extended;
+      kmip_free_encoding_and_ctx(&ctx, &encoding, buffer_total_size);
+      return (KMIP_MEMORY_ALLOC_FAILED);
     }
+  encoding = extended;
   ctx.memset_func (encoding + buffer_total_size, 0, length);
 
   buffer_block_size += length;
