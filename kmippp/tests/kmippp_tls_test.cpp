@@ -336,6 +336,59 @@ TEST (KmipppTlsVerificationTest, EarlierOpenSslErrorIsNotReported)
   ERR_clear_error ();
 }
 
+// The port is a decimal number from 1 to 65535, leading zeros allowed; the
+// first cases are the server's port, which connects.
+TEST (KmipppTlsVerificationTest, InvalidPortIsRefused)
+{
+  TempDir       dir;
+  TestCert      ca (dir, "ca", "DNS:ca.example");
+  TestCert      client (dir, "client", "DNS:client.example", &ca);
+  TestCert      server_cert (dir, "server", "IP:127.0.0.1", &ca);
+  TlsTestServer server (server_cert);
+  const char   *not_a_port = "is not a number from 1 to 65535";
+  const struct
+  {
+    std::string port;
+    const char *error;
+  } cases[] = {
+    { server.port (), "" },
+    { "000" + server.port (), "" },
+    { "", not_a_port },
+    { "0", not_a_port },
+    { "00000", not_a_port },
+    { "65536", not_a_port },
+    { "0065536", not_a_port },
+    { "71232", not_a_port },
+    { "-1", not_a_port },
+    { "+5696", not_a_port },
+    { " 5696", not_a_port },
+    { "5696 ", not_a_port },
+    { "kmip", not_a_port },
+    { std::string ("5696\0x", 6), "contains a nul byte" },
+  };
+  for (const auto &c : cases)
+    {
+      SCOPED_TRACE ("port '" + c.port + "'");
+      std::string error;
+      try
+        {
+          kmippp::context ctx ("127.0.0.1", c.port, client.cert (), client.key (), ca.cert ());
+        }
+      catch (const kmippp::core_error &e)
+        {
+          error = e.what ();
+        }
+      if (*c.error == '\0')
+        {
+          EXPECT_EQ (error, "");
+        }
+      else
+        {
+          EXPECT_TRUE (contains (error, c.error)) << error;
+        }
+    }
+}
+
 TEST (KmipppTlsVerificationTest, HostnameCheckRequiresPeerCheck)
 {
   TempDir  dir;
