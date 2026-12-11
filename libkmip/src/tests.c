@@ -7,7 +7,10 @@
  */
 
 #include "kmip.h"
+#include "kmip_bio.h"
+#include <openssl/bio.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define TEST_PASSED(A, B)                                                                                              \
@@ -10467,6 +10470,112 @@ test_kmip_1_1_test_suite_3_1_3_2_b (TestTracker *tracker)
 
 /* Test Harness */
 
+/* kmip_bio_revoke() and kmip_bio_get_secret() on a BIO that fails them in
+   one way each. On a memory BIO, the call appends its request and reads
+   the response from the front. Without the fixes, most of these paths
+   write to freed memory, which only an ASan build (-DWITH_ASAN=ON)
+   reliably reports. */
+static const uint8 undecodable_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x00, 0x00, 0x00, 0x08, /* Response Message */
+  0x42, 0x00, 0x7A, 0x02, 0x00, 0x00, 0x00, 0x00  /* Response Header, as an Integer */
+};
+static const uint8 truncated_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x00, 0x00, 0x00, 0x08, /* Response Message */
+  0x42, 0x00, 0x7A, 0x01, 0x00, 0x00, 0x00, 0x10  /* Response Header of 16 bytes, absent */
+};
+static const uint8 oversized_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x00, 0x00, 0x20, 0x01 /* Response Message of 8193 bytes */
+};
+
+enum bio_kind
+{
+  BIO_KIND_MEMORY,    /* holds the response */
+  BIO_KIND_READ_ONLY, /* the request cannot be written */
+  BIO_KIND_NULL       /* takes the request, returns no response */
+};
+
+static const struct
+{
+  const char   *name;
+  enum bio_kind kind;
+  const uint8  *response;
+  int           response_size;
+  int           expected;
+} bio_cases[] = {
+  { "undecodable response", BIO_KIND_MEMORY, undecodable_response, sizeof (undecodable_response), KMIP_TYPE_MISMATCH },
+  { "truncated response", BIO_KIND_MEMORY, truncated_response, sizeof (truncated_response), KMIP_ERROR_BUFFER_FULL },
+  { "oversized response", BIO_KIND_MEMORY, oversized_response, sizeof (oversized_response),
+    KMIP_EXCEED_MAX_MESSAGE_SIZE },
+  { "request not written", BIO_KIND_READ_ONLY, undecodable_response, sizeof (undecodable_response), KMIP_IO_FAILURE },
+  { "no response", BIO_KIND_NULL, NULL, 0, KMIP_IO_FAILURE },
+};
+
+static BIO *
+bio_for_case (size_t i)
+{
+  switch (bio_cases[i].kind)
+    {
+    case BIO_KIND_READ_ONLY:
+      return (BIO_new_mem_buf (bio_cases[i].response, bio_cases[i].response_size));
+    case BIO_KIND_NULL:
+      return (BIO_new (BIO_s_null ()));
+    default:
+      {
+        BIO *bio = BIO_new (BIO_s_mem ());
+        if (bio != NULL
+            && BIO_write (bio, bio_cases[i].response, bio_cases[i].response_size) != bio_cases[i].response_size)
+          {
+            BIO_free (bio);
+            bio = NULL;
+          }
+        return (bio);
+      }
+    }
+}
+
+int
+test_bio_revoke_error_paths (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  for (size_t i = 0; i < sizeof (bio_cases) / sizeof (bio_cases[0]); i++)
+    {
+      BIO *bio    = bio_for_case (i);
+      char id[]   = "1";
+      int  result = bio == NULL ? KMIP_OK : kmip_bio_revoke (bio, id, 1, NULL, 0, UNSPECIFIED, 0);
+      BIO_free (bio);
+      if (result != bio_cases[i].expected)
+        {
+          printf ("%s: got %d, expected %d\n", bio_cases[i].name, result, bio_cases[i].expected);
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
+int
+test_bio_get_secret_error_paths (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  for (size_t i = 0; i < sizeof (bio_cases) / sizeof (bio_cases[0]); i++)
+    {
+      BIO  *bio      = bio_for_case (i);
+      char  id[]     = "1";
+      char *key      = NULL;
+      int   key_size = 0;
+      int   result   = bio == NULL ? KMIP_OK : kmip_bio_get_secret (bio, id, 1, &key, &key_size);
+      BIO_free (bio);
+      if (result != bio_cases[i].expected || key != NULL)
+        {
+          printf ("%s: got %d, expected %d\n", bio_cases[i].name, result, bio_cases[i].expected);
+          free (key);
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
 int
 run_tests (void)
 {
@@ -10730,6 +10839,11 @@ run_tests (void)
   test_encode_create_request_payload_kmip_2_0 (&tracker);
   test_encode_request_batch_item_get_payload_kmip_2_0 (&tracker);
   test_encode_response_header_kmip_2_0 (&tracker);
+
+  printf ("\nBIO Tests\n");
+  printf ("---------\n");
+  test_bio_revoke_error_paths (&tracker);
+  test_bio_get_secret_error_paths (&tracker);
 
   printf ("\nSummary\n");
   printf ("================\n");

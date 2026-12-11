@@ -1,6 +1,17 @@
 =========
 Changelog
 =========
+Unreleased
+~~~~~~~~~~
+
+* kmip_bio_revoke() and kmip_bio_get_secret() clear the context's buffer
+  before kmip_destroy() on their error paths, so that kmip_destroy() no
+  longer writes to the freed encoding buffer, e.g. when the response
+  cannot be decoded. kmip_bio_get_secret() returns
+  KMIP_MEMORY_ALLOC_FAILED when it cannot grow the response buffer, and
+  kmip_bio_revoke() returns KMIP_ERROR_BUFFER_FULL, not
+  KMIP_TAG_MISMATCH, for a truncated response.
+
 0.3.3 - July 2025 
 ~~~~~~~~~~~~~~~~~~~~~~
 * The register secret operation usage mask fixed, works Fortanix server
