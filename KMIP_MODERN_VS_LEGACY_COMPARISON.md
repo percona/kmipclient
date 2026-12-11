@@ -23,7 +23,7 @@ Date: 2026-03-26
 | **Protocol Version** | KMIP 1.4 default, op_discover_versions() available | Varies by operation | Comparable |
 | **Extensibility** | Easy (typed request/response, pluggable transport) | Monolithic functions require refactoring | Modern ✅ |
 | **Performance** | Strategic buffer reuse, minimal allocations | Repeated allocations per operation | Modern ✅ |
-| **TLS/Security** | Peer + hostname verification (enabled by default), SNI support | Basic OpenSSL integration | Modern ✅ |
+| **TLS/Security** | Peer + hostname verification (enabled by default), SNI support | Peer verification (enabled by default), optional hostname verification, SNI (kmippp) | Modern ✅ |
 | **Documentation** | Comprehensive doxygen, clear API contracts | Inline C comments, API less discoverable | Modern ✅ |
 | **AddressSanitizer** | First-class support (WITH_ASAN=ON), all tests pass clean | Not supported | Modern ✅ |
 | **Build Integration** | CMake with POSITION_INDEPENDENT_CODE, install targets | Separate CMake files, less integration | Modern ✅ |

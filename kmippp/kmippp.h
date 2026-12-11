@@ -24,8 +24,14 @@ public:
   using name_t = std::string;
   using secret_t = std::string;
 
+  // Connects to the KMIP server and runs the TLS handshake. server_address
+  // is a DNS name or an IP address; an IPv6 address may be in brackets.
+  // verify_peer: the server certificate must chain to ca_cert_fn.
+  // verify_hostname: the certificate must also match server_address (a DNS
+  // name or an IP address); it requires verify_peer. Without it, any
+  // certificate from the CA is accepted, also one issued to a client.
   context (std::string server_address, std::string server_port, std::string client_cert_fn, std::string client_key_fn,
-           std::string ca_cert_fn);
+           std::string ca_cert_fn, bool verify_peer = true, bool verify_hostname = false);
   ~context ();
 
   context (context &&) noexcept = default;

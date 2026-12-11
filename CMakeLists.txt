@@ -36,6 +36,11 @@ add_subdirectory(kmippp)
 add_subdirectory(kmipcore)
 add_subdirectory(kmipclient)
 
+if(BUILD_TESTS)
+  # After kmipclient, which makes GoogleTest available.
+  add_subdirectory(kmippp/tests)
+endif()
+
 find_package(Doxygen)
 
 option(BUILD_DOCS "Build API documentation with Doxygen" ${DOXYGEN_FOUND})

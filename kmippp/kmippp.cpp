@@ -3,12 +3,24 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <stdio.h>
 
+#include <algorithm>
+#include <memory>
 #include <stdexcept>
+
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 #include "core_error.hpp"
 #include "kmip.h"
@@ -18,45 +30,230 @@
 namespace kmippp
 {
 
-context::context (std::string server_address, std::string server_port, std::string client_cert_fn,
-                  std::string client_key_fn, std::string ca_cert_fn)
+namespace
 {
-  ctx_ = SSL_CTX_new (SSLv23_method ());
 
-  if (SSL_CTX_use_certificate_file (ctx_, client_cert_fn.c_str (), SSL_FILETYPE_PEM) != 1)
+// The server host in the two forms the constructor needs; as in
+// kmipclient's NetClientOpenSSL.
+struct server_host
+{
+  // For SNI and the certificate check: a DNS name, without a final dot, or
+  // an IP address.
+  std::string name;
+  // For BIO_set_conn_hostname(): an IPv6 address (and its zone ID) in
+  // brackets, so that OpenSSL does not read its last part as a port.
+  std::string address;
+  // An IP address is checked against an IP SAN, and no SNI is sent.
+  bool        is_ip;
+};
+
+// Letters, digits, '-', '.' and '_'.
+bool
+is_host_name (const std::string &name)
+{
+  return !name.empty ()
+         && std::all_of (name.begin (), name.end (),
+                         [] (char c)
+                           {
+                             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                                    || c == '-' || c == '.' || c == '_';
+                           });
+}
+
+// Whether the dotted IPv4 address from position start of name has an octet
+// with a leading zero, such as "010", which systems read differently.
+bool
+has_leading_zero_octet (const std::string &name, std::size_t start)
+{
+  for (std::size_t octet = start; octet < name.size ();)
     {
-      SSL_CTX_free (ctx_);
+      std::size_t end = name.find ('.', octet);
+      if (end == std::string::npos)
+        {
+          end = name.size ();
+        }
+      if (end - octet > 1 && name[octet] == '0')
+        {
+          return true;
+        }
+      octet = end + 1;
+    }
+  return false;
+}
+
+bool
+is_ipv6_address (const std::string &name)
+{
+  in6_addr addr{};
+  if (inet_pton (AF_INET6, name.c_str (), &addr) != 1)
+    {
+      return false;
+    }
+  const std::size_t ipv4 = name.rfind (':') + 1;
+  return name.find ('.', ipv4) == std::string::npos || !has_leading_zero_octet (name, ipv4);
+}
+
+// Whether the socket layer reads name as an IPv4 address: getaddrinfo()
+// also takes "0177.0.0.1", "0x7f.0.0.1" and "127.1".
+bool
+is_numeric_ipv4 (const std::string &name)
+{
+  BIO_sock_init (); // WSAStartup() on Windows
+  addrinfo hints{};
+  hints.ai_family  = AF_INET;
+  hints.ai_flags   = AI_NUMERICHOST;
+  addrinfo *result = nullptr;
+  if (getaddrinfo (name.c_str (), nullptr, &hints, &result) != 0)
+    {
+      return false;
+    }
+  freeaddrinfo (result);
+  return true;
+}
+
+// No DNS name is only digits and dots (RFC 3696, section 2).
+bool
+is_digits_and_dots (const std::string &name)
+{
+  return std::all_of (name.begin (), name.end (), [] (char c) { return (c >= '0' && c <= '9') || c == '.'; });
+}
+
+// Four decimal octets without leading zeros.
+bool
+is_dotted_quad (const std::string &name)
+{
+  in_addr addr{};
+  return inet_pton (AF_INET, name.c_str (), &addr) == 1 && !has_leading_zero_octet (name, 0);
+}
+
+// A DNS name or an IP address; an IPv6 address may be in brackets and have
+// a zone ID ("fe80::1%eth0"), which only the socket uses. Throws for
+// anything else, which OpenSSL would parse as "host:port" or replace with
+// the local host.
+server_host
+parse_server_host (const std::string &host)
+{
+  const std::string shown = "KMIP server host '" + std::string (host.c_str ()) + "'";
+  if (host.find ('\0') != std::string::npos)
+    {
+      throw core_error (shown + " contains a NUL byte");
+    }
+  const bool        bracketed = host.size () >= 2 && host.front () == '[' && host.back () == ']';
+  const std::string inner     = bracketed ? host.substr (1, host.size () - 2) : host;
+  const std::size_t percent   = inner.find ('%');
+  const bool        has_zone  = percent != std::string::npos;
+  const std::string name      = inner.substr (0, percent);
+  const bool        ipv6      = is_ipv6_address (name) && (!has_zone || is_host_name (inner.substr (percent + 1)));
+  const bool        ipv4      = is_dotted_quad (name);
+  const bool        looks_like_ipv4 = is_numeric_ipv4 (name) || is_digits_and_dots (name);
+  // A final dot (a fully qualified name) is not sent as SNI or checked.
+  const std::string dns_name = name.size () > 1 && name.back () == '.' ? name.substr (0, name.size () - 1) : name;
+  const bool        valid
+      = ipv6 || (!bracketed && !has_zone && is_host_name (name) && dns_name != "." && (ipv4 || !looks_like_ipv4));
+  if (!valid)
+    {
+      throw core_error (shown
+                        + " is not a host name or an IP address (an IPv6 address may be in brackets; the port is a "
+                          "separate parameter)");
+    }
+  if (ipv6)
+    {
+      return { name, "[" + inner + "]", true };
+    }
+  return { ipv4 ? name : dns_name, name, ipv4 };
+}
+
+} // namespace
+
+context::context (std::string server_address, std::string server_port, std::string client_cert_fn,
+                  std::string client_key_fn, std::string ca_cert_fn, bool verify_peer, bool verify_hostname)
+{
+  if (verify_hostname && !verify_peer)
+    {
+      throw core_error ("TLS hostname verification requires TLS peer verification");
+    }
+  const server_host host = parse_server_host (server_address);
+
+  // An error left in this thread's queue would be reported as ours.
+  ERR_clear_error ();
+
+  // Freed here on every error, also when building the message throws.
+  std::unique_ptr<SSL_CTX, decltype (&SSL_CTX_free)> ctx (SSL_CTX_new (SSLv23_method ()), SSL_CTX_free);
+  if (SSL_CTX_use_certificate_file (ctx.get (), client_cert_fn.c_str (), SSL_FILETYPE_PEM) != 1)
+    {
       core_error::raise_with_error_string ("Loading the client certificate failed");
     }
-  if (SSL_CTX_use_PrivateKey_file (ctx_, client_key_fn.c_str (), SSL_FILETYPE_PEM) != 1)
+  if (SSL_CTX_use_PrivateKey_file (ctx.get (), client_key_fn.c_str (), SSL_FILETYPE_PEM) != 1)
     {
-      SSL_CTX_free (ctx_);
       core_error::raise_with_error_string ("Loading the client key failed");
     }
-  if (SSL_CTX_load_verify_locations (ctx_, ca_cert_fn.c_str (), nullptr) != 1)
+  if (SSL_CTX_load_verify_locations (ctx.get (), ca_cert_fn.c_str (), nullptr) != 1)
     {
-      SSL_CTX_free (ctx_);
       core_error::raise_with_error_string ("Loading the CA certificate failed");
     }
+  SSL_CTX_set_verify (ctx.get (), verify_peer ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
 
-  bio_ = BIO_new_ssl_connect (ctx_);
-  if (bio_ == nullptr)
+  std::unique_ptr<BIO, decltype (&BIO_free_all)> bio (BIO_new_ssl_connect (ctx.get ()), BIO_free_all);
+  if (!bio)
     {
-      SSL_CTX_free (ctx_);
       core_error::raise_with_error_string ("BIO_new_ssl_connect failed");
     }
 
   SSL *ssl = nullptr;
-  BIO_get_ssl (bio_, &ssl);
+  BIO_get_ssl (bio.get (), &ssl);
   SSL_set_mode (ssl, SSL_MODE_AUTO_RETRY);
-  BIO_set_conn_hostname (bio_, server_address.c_str ());
-  BIO_set_conn_port (bio_, server_port.c_str ());
-  if (BIO_do_connect (bio_) != 1)
+
+  if (!host.is_ip && SSL_set_tlsext_host_name (ssl, host.name.c_str ()) != 1)
     {
-      BIO_free_all (bio_);
-      SSL_CTX_free (ctx_);
-      core_error::raise_with_error_string ("BIO_do_connect failed");
+      core_error::raise_with_error_string ("Setting the TLS server name failed");
     }
+  if (verify_hostname)
+    {
+      X509_VERIFY_PARAM *param = SSL_get0_param (ssl);
+      X509_VERIFY_PARAM_set_hostflags (param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+      const int set = host.is_ip ? X509_VERIFY_PARAM_set1_ip_asc (param, host.name.c_str ())
+                                 : X509_VERIFY_PARAM_set1_host (param, host.name.c_str (), 0);
+      if (set != 1)
+        {
+          core_error::raise_with_error_string ("Setting the TLS host name to verify failed");
+        }
+    }
+
+  BIO_set_conn_hostname (bio.get (), host.address.c_str ());
+  BIO_set_conn_port (bio.get (), server_port.c_str ());
+  if (BIO_do_connect (bio.get ()) != 1)
+    {
+      std::string message       = "BIO_do_connect failed";
+      const long  verify_result = SSL_get_verify_result (ssl);
+      if (verify_peer && verify_result != X509_V_OK)
+        {
+          message += " (certificate verification: ";
+          message += X509_verify_cert_error_string (verify_result);
+          message += ")";
+        }
+      core_error::raise_with_error_string (message);
+    }
+
+  if (verify_peer)
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+      const bool has_peer_cert = SSL_get0_peer_certificate (ssl) != nullptr;
+#else
+      X509      *peer_cert     = SSL_get_peer_certificate (ssl);
+      const bool has_peer_cert = peer_cert != nullptr;
+      X509_free (peer_cert);
+#endif
+      const long verify_result = SSL_get_verify_result (ssl);
+      if (!has_peer_cert || verify_result != X509_V_OK)
+        {
+          throw core_error (
+              std::string ("TLS peer verification failed: ")
+              + (has_peer_cert ? X509_verify_cert_error_string (verify_result) : "no server certificate"));
+        }
+    }
+
+  ctx_ = ctx.release ();
+  bio_ = bio.release ();
 }
 
 context::~context ()
