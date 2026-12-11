@@ -11,6 +11,8 @@ enable_testing()
 set(KMIP_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 option(WITH_ASAN "Enable AddressSanitizer for project build" OFF)
 option(BUILD_KMIP_TESTS "Build and register libkmip/src/tests.c with CTest" OFF)
+# kmipcore and kmipclient need C++20; libkmip and kmippp do not.
+option(KMIP_BUILD_KMIPCLIENT "Build kmipcore, kmipclient and the kmippp tests" OFF)
 
 if(BUILD_KMIP_TESTS)
   enable_testing()
@@ -33,12 +35,14 @@ endif()
 
 add_subdirectory(libkmip/src)
 add_subdirectory(kmippp)
-add_subdirectory(kmipcore)
-add_subdirectory(kmipclient)
+if(KMIP_BUILD_KMIPCLIENT)
+  add_subdirectory(kmipcore)
+  add_subdirectory(kmipclient)
 
-if(BUILD_TESTS)
-  # After kmipclient, which makes GoogleTest available.
-  add_subdirectory(kmippp/tests)
+  if(BUILD_TESTS)
+    # After kmipclient, which makes GoogleTest available.
+    add_subdirectory(kmippp/tests)
+  endif()
 endif()
 
 find_package(Doxygen)

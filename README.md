@@ -25,7 +25,9 @@ cmake -S . -B cmake-build-debug -DCMAKE_BUILD_TYPE=Debug
 cmake --build cmake-build-debug -j
 ```
 
-By default, `BUILD_KMIP_TESTS` is `OFF`.
+By default, `BUILD_KMIP_TESTS` is `OFF`, and only libkmip and kmippp are
+built. `KMIP_BUILD_KMIPCLIENT=ON` also builds kmipcore and kmipclient, which
+need a C++20 compiler.
 
 ## Run Demos
 
@@ -48,6 +50,9 @@ ctest --test-dir cmake-build-tests --output-on-failure
 
 `BUILD_KMIP_TESTS=ON` builds `libkmip/src/tests.c` into the `kmip_tests` target
 and registers it with CTest.
+
+The kmippp, kmipcore and kmipclient tests also need
+`-DKMIP_BUILD_KMIPCLIENT=ON -DBUILD_TESTS=ON`.
 
 ## Build with ASAN
 

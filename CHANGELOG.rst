@@ -4,6 +4,10 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* kmipcore and kmipclient are built only with KMIP_BUILD_KMIPCLIENT=ON
+  (default OFF), as they need C++20. By default only libkmip and kmippp
+  are built and installed. The kmippp tests need KMIP_BUILD_KMIPCLIENT=ON
+  and BUILD_TESTS=ON.
 * kmippp::context takes two more parameters, verify_peer (default true)
   and verify_hostname (default false). With verify_peer, the TLS handshake
   checks that the server certificate chains to ca_cert_fn; before, any
