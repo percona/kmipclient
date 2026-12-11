@@ -15,6 +15,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA */
 
 #include "TlsTestServer.hpp"
+#include "connect_address.hpp"
 #include "core_error.hpp"
 #include "kmippp.h"
 
@@ -25,7 +26,9 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <future>
+#include <memory>
 #include <string>
 
 using kmipclient::test::Loopback;
@@ -79,6 +82,32 @@ contains (std::string error, const std::string &text)
 // Both checks report the CA error: the handshake with SSL_VERIFY_PEER, and
 // the check after it.
 const char *const untrusted = "unable to get local issuer certificate";
+
+// Binds port on the IPv6 loopback without listening, so that no other
+// process can answer there for a server on 127.0.0.1. Not valid when the
+// port is taken there.
+kmipclient::test::Socket
+hold_ipv6_loopback_port (const std::string &port)
+{
+  kmipclient::test::Socket s (::socket (AF_INET6, SOCK_STREAM, 0));
+  sockaddr_in6             addr{};
+  addr.sin6_family           = AF_INET6;
+  addr.sin6_addr.s6_addr[15] = 1; // ::1
+  addr.sin6_port             = htons (static_cast<uint16_t> (std::stoi (port)));
+  if (!s.valid () || ::bind (s.get (), reinterpret_cast<sockaddr *> (&addr), sizeof (addr)) != 0)
+    {
+      return kmipclient::test::Socket ();
+    }
+  return s;
+}
+
+// A BIO whose BIO_C_SET_CONNECT fails for the port (larg 1) and succeeds
+// for the host (larg 0), as when OpenSSL runs out of memory.
+long
+refuse_port_ctrl (BIO *, int cmd, long larg, void *)
+{
+  return cmd == BIO_C_SET_CONNECT && larg == 1 ? 0 : 1;
+}
 
 } // namespace
 
@@ -173,6 +202,82 @@ TEST (KmipppTlsVerificationTest, DefaultsVerifyThePeerOnly)
   EXPECT_EQ (connect_error ("127.0.0.1", server, client, ca.cert ()), "");
   const std::string error = connect_error ("127.0.0.1", server, client, other_ca.cert ());
   EXPECT_TRUE (contains (error, untrusted)) << error;
+}
+
+// An IPv6 address without brackets is the server's address too: OpenSSL
+// takes it only in brackets, and connected to the local host without them.
+TEST (KmipppTlsVerificationTest, BareIpv6AddressIsTheServer)
+{
+  if (!kmipclient::test::ipv6_loopback_available ())
+    {
+      GTEST_SKIP () << "the host has no IPv6 loopback";
+    }
+  TempDir  dir;
+  TestCert ca (dir, "ca", "DNS:ca.example");
+  TestCert client (dir, "client", "DNS:client.example", &ca);
+  TestCert server_cert (dir, "server", "IP:127.0.0.1,IP:::1", &ca);
+  for (const char *host : { "::1", "[::1]" })
+    {
+      SCOPED_TRACE (host);
+      for (int attempt = 1;; ++attempt)
+        {
+          TlsTestServer ipv4_server (server_cert);
+          const auto    held = hold_ipv6_loopback_port (ipv4_server.port ());
+          if (!held.valid ())
+            {
+              ASSERT_LT (attempt, 10) << "no port free on both loopback addresses";
+              continue;
+            }
+          EXPECT_NE (connect_error (host, ipv4_server, client, ca.cert (), true, true), "");
+          break;
+        }
+      TlsTestServer ipv6_server (server_cert, {}, std::chrono::seconds (5), Loopback::IPv6);
+      EXPECT_EQ (connect_error (host, ipv6_server, client, ca.cert (), true, true), "");
+    }
+}
+
+// OpenSSL's refusal of the host or port is an error, not a connection to
+// the local host.
+TEST (KmipppConnectAddressTest, RefusedHostOrPortIsAnError)
+{
+  std::unique_ptr<BIO_METHOD, decltype (&BIO_meth_free)> refuse_port (
+      BIO_meth_new (BIO_get_new_index () | BIO_TYPE_SOURCE_SINK, "refuse port"), BIO_meth_free);
+  ASSERT_TRUE (refuse_port);
+  BIO_meth_set_ctrl (refuse_port.get (), refuse_port_ctrl);
+  const struct
+  {
+    const char       *address;
+    const BIO_METHOD *method;
+    const char       *error;
+  } cases[] = {
+    { "::1", BIO_s_connect (), "bio_set_conn_hostname failed for '::1'" },
+    { "[::1]", refuse_port.get (), "bio_set_conn_port failed for '5696'" },
+    { "[::1]", BIO_s_connect (), "" },
+  };
+  for (const auto &c : cases)
+    {
+      SCOPED_TRACE (c.address);
+      std::unique_ptr<BIO, decltype (&BIO_free)> bio (BIO_new (c.method), BIO_free);
+      ASSERT_TRUE (bio);
+      std::string error;
+      try
+        {
+          kmippp::detail::set_connect_address (bio.get (), c.address, "5696");
+        }
+      catch (const kmippp::core_error &e)
+        {
+          error = e.what ();
+        }
+      if (*c.error == '\0')
+        {
+          EXPECT_EQ (error, "");
+        }
+      else
+        {
+          EXPECT_TRUE (contains (error, c.error)) << error;
+        }
+    }
+  ERR_clear_error ();
 }
 
 // OpenSSL would read these as other hosts, or with a port.
