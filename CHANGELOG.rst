@@ -34,6 +34,28 @@ Unreleased
   KMIP_MEMORY_ALLOC_FAILED when it cannot grow the response buffer, and
   kmip_bio_revoke() returns KMIP_ERROR_BUFFER_FULL, not
   KMIP_TAG_MISMATCH, for a truncated response.
+* The kmip_bio_* functions read the response until it is complete, as a
+  TLS BIO returns at most one record per read; before, a response larger
+  than one record failed with KMIP_IO_FAILURE. They return
+  KMIP_MALFORMED_RESPONSE for a negative response length, and
+  KMIP_EXCEED_MAX_MESSAGE_SIZE for one whose response size would not fit
+  in an int.
+* A failed operation's response may omit the Result Message. Its Result
+  Message is copied to the context's error message up to
+  error_message_size, and to the last result without writing past it.
+* kmip_bio_get_secret(), kmip_bio_get_symmetric_key() and
+  kmip_bio_get_symmetric_key_with_context() return KMIP_OBJECT_MISMATCH
+  for a Key Value sent as a Byte String.
+* The kmip_bio_* functions that read a response share one reader. They
+  all return KMIP_MEMORY_ALLOC_FAILED when they cannot grow the response
+  buffer.
+* kmip_bio_get_symmetric_key_with_context() no longer leaves the
+  context's buffer pointing to freed memory on its error paths.
+* kmip_bio_locate_with_context() frees its request when reading the
+  response fails.
+* kmip_decode_int32_be() no longer shifts into the sign bit of an int.
+* A WITH_UBSAN CMake option builds with UndefinedBehaviorSanitizer; any
+  finding aborts.
 
 0.3.3 - July 2025 
 ~~~~~~~~~~~~~~~~~~~~~~

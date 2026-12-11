@@ -10,6 +10,7 @@ enable_testing()
 
 set(KMIP_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 option(WITH_ASAN "Enable AddressSanitizer for project build" OFF)
+option(WITH_UBSAN "Enable UndefinedBehaviorSanitizer for project build; any finding aborts" OFF)
 option(BUILD_KMIP_TESTS "Build and register libkmip/src/tests.c with CTest" OFF)
 # kmipcore and kmipclient need C++20; libkmip and kmippp do not.
 option(KMIP_BUILD_KMIPCLIENT "Build kmipcore, kmipclient and the kmippp tests" OFF)
@@ -29,6 +30,20 @@ if(WITH_ASAN)
     string(APPEND CMAKE_SHARED_LINKER_FLAGS " ${_asan_link_flags}")
   else()
     message(FATAL_ERROR "WITH_ASAN=ON is supported only with Clang or GCC compilers")
+  endif()
+endif()
+
+if(WITH_UBSAN)
+  if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    set(_ubsan_compile_flags "-fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer")
+    set(_ubsan_link_flags "-fsanitize=undefined")
+
+    string(APPEND CMAKE_C_FLAGS " ${_ubsan_compile_flags}")
+    string(APPEND CMAKE_CXX_FLAGS " ${_ubsan_compile_flags}")
+    string(APPEND CMAKE_EXE_LINKER_FLAGS " ${_ubsan_link_flags}")
+    string(APPEND CMAKE_SHARED_LINKER_FLAGS " ${_ubsan_link_flags}")
+  else()
+    message(FATAL_ERROR "WITH_UBSAN=ON is supported only with Clang or GCC compilers")
   endif()
 endif()
 

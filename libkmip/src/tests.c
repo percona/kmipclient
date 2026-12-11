@@ -8,6 +8,8 @@
 
 #include "kmip.h"
 #include "kmip_bio.h"
+#include "kmip_locate.h"
+#include <limits.h>
 #include <openssl/bio.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10486,13 +10488,99 @@ static const uint8 truncated_response[] = {
 static const uint8 oversized_response[] = {
   0x42, 0x00, 0x7B, 0x01, 0x00, 0x00, 0x20, 0x01 /* Response Message of 8193 bytes */
 };
+static const uint8 negative_length_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x80, 0x00, 0x00, 0x00 /* Response Message, length 0x80000000 */
+};
+static const uint8 int_max_length_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x7F, 0xFF, 0xFF, 0xF8 /* Response Message, length INT_MAX - 7 */
+};
 
 enum bio_kind
 {
   BIO_KIND_MEMORY,    /* holds the response */
   BIO_KIND_READ_ONLY, /* the request cannot be written */
-  BIO_KIND_NULL       /* takes the request, returns no response */
+  BIO_KIND_NULL,      /* takes the request, returns no response */
+  BIO_KIND_CHUNKED    /* holds the response, returns at most 5 bytes per read */
 };
+
+/* A BIO that takes the request and returns the response in short reads, as
+   a TLS BIO returns at most one record per BIO_read(). */
+static struct
+{
+  const uint8 *data;
+  int          size;
+  int          pos;
+} chunked_source;
+
+static int
+chunked_write (BIO *bio, const char *in, int n)
+{
+  (void)bio;
+  (void)in;
+  return (n);
+}
+
+static int
+chunked_read (BIO *bio, char *out, int n)
+{
+  (void)bio;
+  int left = chunked_source.size - chunked_source.pos;
+  int k    = n < left ? n : left;
+  if (k > 5)
+    k = 5;
+  memcpy (out, chunked_source.data + chunked_source.pos, k);
+  chunked_source.pos += k;
+  return (k);
+}
+
+static long
+chunked_ctrl (BIO *bio, int cmd, long num, void *ptr)
+{
+  (void)bio;
+  (void)num;
+  (void)ptr;
+  return (cmd == BIO_CTRL_FLUSH ? 1 : 0);
+}
+
+static BIO *
+new_test_bio (enum bio_kind kind, const uint8 *response, int response_size)
+{
+  static BIO_METHOD *chunked_method = NULL;
+  switch (kind)
+    {
+    case BIO_KIND_READ_ONLY:
+      return (BIO_new_mem_buf (response, response_size));
+    case BIO_KIND_NULL:
+      return (BIO_new (BIO_s_null ()));
+    case BIO_KIND_CHUNKED:
+      {
+        if (chunked_method == NULL)
+          {
+            chunked_method = BIO_meth_new (BIO_get_new_index () | BIO_TYPE_SOURCE_SINK, "chunked");
+            BIO_meth_set_write (chunked_method, chunked_write);
+            BIO_meth_set_read (chunked_method, chunked_read);
+            BIO_meth_set_ctrl (chunked_method, chunked_ctrl);
+          }
+        chunked_source.data = response;
+        chunked_source.size = response_size;
+        chunked_source.pos  = 0;
+        BIO *bio            = BIO_new (chunked_method);
+        if (bio != NULL)
+          BIO_set_init (bio, 1);
+        return (bio);
+      }
+    default:
+      {
+        BIO *bio = BIO_new (BIO_s_mem ());
+        if (bio != NULL && BIO_write (bio, response, response_size) != response_size)
+          {
+            BIO_free (bio);
+            bio = NULL;
+          }
+        return (bio);
+      }
+    }
+}
 
 static const struct
 {
@@ -10508,29 +10596,14 @@ static const struct
     KMIP_EXCEED_MAX_MESSAGE_SIZE },
   { "request not written", BIO_KIND_READ_ONLY, undecodable_response, sizeof (undecodable_response), KMIP_IO_FAILURE },
   { "no response", BIO_KIND_NULL, NULL, 0, KMIP_IO_FAILURE },
+  { "negative length", BIO_KIND_MEMORY, negative_length_response, sizeof (negative_length_response),
+    KMIP_MALFORMED_RESPONSE },
 };
 
 static BIO *
 bio_for_case (size_t i)
 {
-  switch (bio_cases[i].kind)
-    {
-    case BIO_KIND_READ_ONLY:
-      return (BIO_new_mem_buf (bio_cases[i].response, bio_cases[i].response_size));
-    case BIO_KIND_NULL:
-      return (BIO_new (BIO_s_null ()));
-    default:
-      {
-        BIO *bio = BIO_new (BIO_s_mem ());
-        if (bio != NULL
-            && BIO_write (bio, bio_cases[i].response, bio_cases[i].response_size) != bio_cases[i].response_size)
-          {
-            BIO_free (bio);
-            bio = NULL;
-          }
-        return (bio);
-      }
-    }
+  return (new_test_bio (bio_cases[i].kind, bio_cases[i].response, bio_cases[i].response_size));
 }
 
 int
@@ -10571,6 +10644,608 @@ test_bio_get_secret_error_paths (TestTracker *tracker)
           printf ("%s: got %d, expected %d\n", bio_cases[i].name, result, bio_cases[i].expected);
           free (key);
           TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
+/* Allocators that fail on request. */
+struct failing_allocator
+{
+  int    calloc_calls;
+  int    fail_calloc_call;  /* 0: never */
+  size_t fail_calloc_bytes; /* 0: never */
+  int    fail_realloc;
+};
+
+static void *
+failing_calloc (void *state, size_t num, size_t size)
+{
+  struct failing_allocator *a = state;
+  if (++a->calloc_calls == a->fail_calloc_call || (a->fail_calloc_bytes != 0 && num * size == a->fail_calloc_bytes))
+    return (NULL);
+  return (calloc (num, size));
+}
+
+static void *
+failing_realloc (void *state, void *ptr, size_t size)
+{
+  struct failing_allocator *a = state;
+  return (a->fail_realloc ? NULL : realloc (ptr, size));
+}
+
+/* Refuses more than 1 MiB, so a broken length check fails fast instead of
+   allocating up to 2 GiB. */
+static void *
+capped_realloc (void *state, void *ptr, size_t size)
+{
+  (void)state;
+  return (size > 1024 * 1024 ? NULL : realloc (ptr, size));
+}
+
+/* Returned by the helpers below when a call leaves ctx->buffer set. */
+#define BUFFER_LEFT_SET (-1000)
+
+static int
+buffer_left_set (const KMIP *ctx)
+{
+  return (ctx->buffer != NULL || ctx->index != NULL || ctx->size != 0);
+}
+
+/* Runs kmip_bio_get_symmetric_key_with_context() on an initialised ctx,
+   checks that ctx->buffer is cleared, then destroys ctx. */
+static int
+get_with_context (KMIP *ctx, BIO *bio, char *id, char **key, int *key_size)
+{
+  int result      = kmip_bio_get_symmetric_key_with_context (ctx, bio, id, (int)strlen (id), key, key_size);
+  int buffer_left = buffer_left_set (ctx);
+  kmip_set_buffer (ctx, NULL, 0);
+  kmip_destroy (ctx);
+  return (buffer_left ? BUFFER_LEFT_SET : result);
+}
+
+static int
+get_symmetric_key_with_context (BIO *bio, int max_message_size, char **key, int *key_size)
+{
+  if (bio == NULL)
+    return (KMIP_OK);
+  KMIP ctx = { 0 };
+  kmip_init (&ctx, NULL, 0, KMIP_1_0);
+  ctx.realloc_func = capped_realloc;
+  if (max_message_size > 0)
+    ctx.max_message_size = max_message_size;
+  char id[] = "1";
+  return (get_with_context (&ctx, bio, id, key, key_size));
+}
+
+int
+test_bio_get_symmetric_key_with_context_error_paths (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  for (size_t i = 0; i < sizeof (bio_cases) / sizeof (bio_cases[0]) + 1; i++)
+    {
+      /* The last case: a length that is at most max_message_size, but too
+         large for the response size to fit in an int. */
+      int last = i == sizeof (bio_cases) / sizeof (bio_cases[0]);
+      const char *name = last ? "length above INT_MAX - 8" : bio_cases[i].name;
+      int expected = last ? KMIP_EXCEED_MAX_MESSAGE_SIZE : bio_cases[i].expected;
+      char *key      = NULL;
+      int   key_size = 0;
+      BIO        *bio = last ? new_test_bio (BIO_KIND_MEMORY, int_max_length_response, sizeof (int_max_length_response))
+                             : bio_for_case (i);
+      int         result = get_symmetric_key_with_context (bio, last ? INT_MAX : 0, &key, &key_size);
+      BIO_free (bio);
+      if (result != expected || key != NULL)
+        {
+          printf ("%s: got %d, expected %d\n", name, result, expected);
+          free (key);
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
+/* Get and Revoke responses that decode, written out because
+   kmip_encode_get_response_payload() does not encode Secret Data. */
+// clang-format off
+static const uint8 get_secret_data_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x00, 0x00, 0x01, 0x10, /* Response Message */
+  0x42, 0x00, 0x7A, 0x01, 0x00, 0x00, 0x00, 0x48, /*   Response Header */
+  0x42, 0x00, 0x69, 0x01, 0x00, 0x00, 0x00, 0x20, /*     Protocol Version */
+  0x42, 0x00, 0x6A, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*       Major: 1 */
+  0x42, 0x00, 0x6B, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, /*       Minor: 4 */
+  0x42, 0x00, 0x92, 0x09, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x4F, 0x9A, 0x54, 0xE7, /*     Time Stamp */
+  0x42, 0x00, 0x0D, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*     Batch Count: 1 */
+  0x42, 0x00, 0x0F, 0x01, 0x00, 0x00, 0x00, 0xB8, /*   Batch Item */
+  0x42, 0x00, 0x5C, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, /*     Operation: Get */
+  0x42, 0x00, 0x7F, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /*     Result Status: Success */
+  0x42, 0x00, 0x7C, 0x01, 0x00, 0x00, 0x00, 0x90, /*     Response Payload */
+  0x42, 0x00, 0x57, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, /*       Object Type: Secret Data */
+  0x42, 0x00, 0x94, 0x07, 0x00, 0x00, 0x00, 0x01, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /*       Unique Identifier: "1" */
+  0x42, 0x00, 0x85, 0x01, 0x00, 0x00, 0x00, 0x68, /*       Secret Data */
+  0x42, 0x00, 0x86, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*         Secret Data Type: Password */
+  0x42, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x50, /*         Key Block */
+  0x42, 0x00, 0x42, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*           Key Format Type: Raw */
+  0x42, 0x00, 0x45, 0x01, 0x00, 0x00, 0x00, 0x18, /*           Key Value */
+  0x42, 0x00, 0x43, 0x08, 0x00, 0x00, 0x00, 0x10, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, /*             Key Material: 16 bytes */
+  0x42, 0x00, 0x28, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, /*           Cryptographic Algorithm: AES */
+  0x42, 0x00, 0x2A, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00 /*           Cryptographic Length: 128 */
+};
+static const uint8 get_symmetric_key_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x00, 0x00, 0x01, 0x00, /* Response Message */
+  0x42, 0x00, 0x7A, 0x01, 0x00, 0x00, 0x00, 0x48, /*   Response Header */
+  0x42, 0x00, 0x69, 0x01, 0x00, 0x00, 0x00, 0x20, /*     Protocol Version */
+  0x42, 0x00, 0x6A, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*       Major: 1 */
+  0x42, 0x00, 0x6B, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, /*       Minor: 4 */
+  0x42, 0x00, 0x92, 0x09, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x4F, 0x9A, 0x54, 0xE7, /*     Time Stamp */
+  0x42, 0x00, 0x0D, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*     Batch Count: 1 */
+  0x42, 0x00, 0x0F, 0x01, 0x00, 0x00, 0x00, 0xA8, /*   Batch Item */
+  0x42, 0x00, 0x5C, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, /*     Operation: Get */
+  0x42, 0x00, 0x7F, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /*     Result Status: Success */
+  0x42, 0x00, 0x7C, 0x01, 0x00, 0x00, 0x00, 0x80, /*     Response Payload */
+  0x42, 0x00, 0x57, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, /*       Object Type: Symmetric Key */
+  0x42, 0x00, 0x94, 0x07, 0x00, 0x00, 0x00, 0x01, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /*       Unique Identifier: "1" */
+  0x42, 0x00, 0x8F, 0x01, 0x00, 0x00, 0x00, 0x58, /*       Symmetric Key */
+  0x42, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x50, /*         Key Block */
+  0x42, 0x00, 0x42, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*           Key Format Type: Raw */
+  0x42, 0x00, 0x45, 0x01, 0x00, 0x00, 0x00, 0x18, /*           Key Value */
+  0x42, 0x00, 0x43, 0x08, 0x00, 0x00, 0x00, 0x10, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, /*             Key Material: 16 bytes */
+  0x42, 0x00, 0x28, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, /*           Cryptographic Algorithm: AES */
+  0x42, 0x00, 0x2A, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00 /*           Cryptographic Length: 128 */
+};
+static const uint8 get_failed_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x00, 0x00, 0x00, 0x88, /* Response Message */
+  0x42, 0x00, 0x7A, 0x01, 0x00, 0x00, 0x00, 0x48, /*   Response Header */
+  0x42, 0x00, 0x69, 0x01, 0x00, 0x00, 0x00, 0x20, /*     Protocol Version */
+  0x42, 0x00, 0x6A, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*       Major: 1 */
+  0x42, 0x00, 0x6B, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, /*       Minor: 4 */
+  0x42, 0x00, 0x92, 0x09, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x4F, 0x9A, 0x54, 0xE7, /*     Time Stamp */
+  0x42, 0x00, 0x0D, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*     Batch Count: 1 */
+  0x42, 0x00, 0x0F, 0x01, 0x00, 0x00, 0x00, 0x30, /*   Batch Item */
+  0x42, 0x00, 0x5C, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, /*     Operation: Get */
+  0x42, 0x00, 0x7F, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*     Result Status: Operation Failed */
+  0x42, 0x00, 0x7E, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 /*     Result Reason: Item Not Found; no Result Message */
+};
+static const uint8 revoke_failed_response[] = {
+  0x42, 0x00, 0x7B, 0x01, 0x00, 0x00, 0x00, 0x88, /* Response Message */
+  0x42, 0x00, 0x7A, 0x01, 0x00, 0x00, 0x00, 0x48, /*   Response Header */
+  0x42, 0x00, 0x69, 0x01, 0x00, 0x00, 0x00, 0x20, /*     Protocol Version */
+  0x42, 0x00, 0x6A, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*       Major: 1 */
+  0x42, 0x00, 0x6B, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, /*       Minor: 4 */
+  0x42, 0x00, 0x92, 0x09, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x4F, 0x9A, 0x54, 0xE7, /*     Time Stamp */
+  0x42, 0x00, 0x0D, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*     Batch Count: 1 */
+  0x42, 0x00, 0x0F, 0x01, 0x00, 0x00, 0x00, 0x30, /*   Batch Item */
+  0x42, 0x00, 0x5C, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, /*     Operation: Revoke */
+  0x42, 0x00, 0x7F, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, /*     Result Status: Operation Failed */
+  0x42, 0x00, 0x7E, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 /*     Result Reason: Item Not Found; no Result Message */
+};
+// clang-format on
+
+static const uint8 expected_key[16]
+    = { 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F };
+
+enum bio_call
+{
+  CALL_GET_SECRET,
+  CALL_GET_SYMMETRIC_KEY,
+  CALL_GET_SYMMETRIC_KEY_WITH_CONTEXT,
+  CALL_REVOKE
+};
+
+static const struct
+{
+  const char   *name;
+  enum bio_call call;
+  const uint8  *response;
+  int           response_size;
+  enum bio_kind kind;
+  int           key_value_as_byte_string;
+  int           expected;
+} response_cases[] = {
+  { "Secret Data", CALL_GET_SECRET, get_secret_data_response, sizeof (get_secret_data_response), BIO_KIND_MEMORY, 0,
+    KMIP_OK },
+  { "Secret Data in 5-byte reads", CALL_GET_SECRET, get_secret_data_response, sizeof (get_secret_data_response),
+    BIO_KIND_CHUNKED, 0, KMIP_OK },
+  { "Secret Data, Key Value as a Byte String", CALL_GET_SECRET, get_secret_data_response,
+    sizeof (get_secret_data_response), BIO_KIND_MEMORY, 1, KMIP_OBJECT_MISMATCH },
+  { "Symmetric Key", CALL_GET_SYMMETRIC_KEY, get_symmetric_key_response, sizeof (get_symmetric_key_response),
+    BIO_KIND_MEMORY, 0, KMIP_OK },
+  { "Symmetric Key, Key Value as a Byte String", CALL_GET_SYMMETRIC_KEY, get_symmetric_key_response,
+    sizeof (get_symmetric_key_response), BIO_KIND_MEMORY, 1, KMIP_OBJECT_MISMATCH },
+  { "Symmetric Key with a context", CALL_GET_SYMMETRIC_KEY_WITH_CONTEXT, get_symmetric_key_response,
+    sizeof (get_symmetric_key_response), BIO_KIND_MEMORY, 0, KMIP_OK },
+  { "Symmetric Key with a context in 5-byte reads", CALL_GET_SYMMETRIC_KEY_WITH_CONTEXT, get_symmetric_key_response,
+    sizeof (get_symmetric_key_response), BIO_KIND_CHUNKED, 0, KMIP_OK },
+  { "Symmetric Key with a context, Key Value as a Byte String", CALL_GET_SYMMETRIC_KEY_WITH_CONTEXT,
+    get_symmetric_key_response, sizeof (get_symmetric_key_response), BIO_KIND_MEMORY, 1, KMIP_OBJECT_MISMATCH },
+  { "Get failed without a Result Message", CALL_GET_SECRET, get_failed_response, sizeof (get_failed_response),
+    BIO_KIND_MEMORY, 0, KMIP_STATUS_OPERATION_FAILED },
+  { "Revoke failed without a Result Message", CALL_REVOKE, revoke_failed_response, sizeof (revoke_failed_response),
+    BIO_KIND_MEMORY, 0, KMIP_STATUS_OPERATION_FAILED },
+};
+
+/* Sends the Key Value structure's bytes as a Byte String Key Value. */
+static void
+key_value_as_byte_string (uint8 *response, int size)
+{
+  for (int i = 0; i + 8 <= size; i += 8)
+    {
+      if (response[i] == 0x42 && response[i + 1] == 0x00 && response[i + 2] == 0x45 && response[i + 3] == 0x01)
+        {
+          response[i + 3] = 0x08;
+          return;
+        }
+    }
+}
+
+int
+test_bio_response_checks (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  for (size_t i = 0; i < sizeof (response_cases) / sizeof (response_cases[0]); i++)
+    {
+      uint8 response[512] = { 0 };
+      int   size          = response_cases[i].response_size;
+      memcpy (response, response_cases[i].response, size);
+      if (response_cases[i].key_value_as_byte_string)
+        key_value_as_byte_string (response, size);
+
+      BIO  *bio      = new_test_bio (response_cases[i].kind, response, size);
+      char  id[]     = "1";
+      char *key      = NULL;
+      int   key_size = 0;
+      int   result   = KMIP_OK;
+      switch (response_cases[i].call)
+        {
+        case CALL_GET_SECRET:
+          result = kmip_bio_get_secret (bio, id, 1, &key, &key_size);
+          break;
+        case CALL_GET_SYMMETRIC_KEY:
+          result = kmip_bio_get_symmetric_key (bio, id, 1, &key, &key_size);
+          break;
+        case CALL_GET_SYMMETRIC_KEY_WITH_CONTEXT:
+          result = get_symmetric_key_with_context (bio, 0, &key, &key_size);
+          break;
+        case CALL_REVOKE:
+          result = kmip_bio_revoke (bio, id, 1, NULL, 0, UNSPECIFIED, 0);
+          break;
+        }
+      BIO_free (bio);
+
+      int key_ok = result != KMIP_OK || response_cases[i].call == CALL_REVOKE
+                   || (key != NULL && key_size == (int)sizeof (expected_key)
+                       && memcmp (key, expected_key, sizeof (expected_key)) == 0);
+      free (key);
+      if (result != response_cases[i].expected || !key_ok)
+        {
+          printf ("%s: got %d, expected %d%s\n", response_cases[i].name, result, response_cases[i].expected,
+                  key_ok ? "" : ", wrong key");
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
+static void
+put_length (uint8 *at, int length)
+{
+  at[0] = (uint8)(length >> 24);
+  at[1] = (uint8)(length >> 16);
+  at[2] = (uint8)(length >> 8);
+  at[3] = (uint8)length;
+}
+
+/* get_failed_response with a Result Message of message_size bytes:
+   "abc...zab...". */
+static int
+failed_get_with_result_message (uint8 *out, int message_size)
+{
+  int padded = (message_size + 7) / 8 * 8;
+  int item   = 8 + padded;
+  memcpy (out, get_failed_response, sizeof (get_failed_response));
+  uint8 *message = out + sizeof (get_failed_response);
+  const uint8 header[]
+      = { 0x42, 0x00, 0x7D, 0x07, (uint8)(message_size >> 24), (uint8)(message_size >> 16),
+          (uint8)(message_size >> 8), (uint8)message_size };
+  memcpy (message, header, sizeof (header));
+  for (int i = 0; i < message_size; i++)
+    message[8 + i] = (uint8)('a' + i % 26);
+  memset (message + 8 + message_size, 0, padded - message_size);
+  put_length (out + 4, 0x88 + item);  /* Response Message */
+  put_length (out + 92, 0x30 + item); /* Batch Item */
+  return ((int)sizeof (get_failed_response) + item);
+}
+
+/* Whether text holds the first n characters of that Result Message. */
+static int
+is_result_message_text (const char *text, int n)
+{
+  for (int i = 0; i < n; i++)
+    if (text[i] != 'a' + i % 26)
+      return (0);
+  return (1);
+}
+
+int
+test_bio_result_message_length (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  /* The Result Message goes to ctx->error_message (error_message_size
+     bytes with the NUL) and to the last result (511 characters). Expected
+     lengths: -1 for no error message, -2 for not checked (an
+     error_message_size of 0 leaves no room for text). */
+  static const struct
+  {
+    int    message_size;
+    int    error_message_size;
+    size_t fail_calloc_bytes;
+    int    expected_error_message;
+    int    expected_last_result;
+  } cases[] = {
+    { 200, 512, 0, 200, 200 }, { 200, 200, 0, 199, 200 }, { 300, 512, 0, 300, 300 },  { 512, 512, 0, 511, 511 },
+    { 300, 200, 0, 199, 300 }, { 300, 0, 0, -2, 300 },    { 300, 333, 333, -1, 300 },
+  };
+  for (size_t i = 0; i < sizeof (cases) / sizeof (cases[0]); i++)
+    {
+      uint8                    response[1024];
+      int                      size      = failed_get_with_result_message (response, cases[i].message_size);
+      BIO                     *bio       = new_test_bio (BIO_KIND_MEMORY, response, size);
+      struct failing_allocator allocator = { 0, 0, cases[i].fail_calloc_bytes, 0 };
+      KMIP                     ctx       = { 0 };
+      kmip_init (&ctx, NULL, 0, KMIP_1_0);
+      ctx.state                 = &allocator;
+      ctx.calloc_func           = failing_calloc;
+      ctx.error_message_size = cases[i].error_message_size;
+      char        id[]          = "1";
+      char       *key           = NULL;
+      int         key_size      = 0;
+      int         result        = kmip_bio_get_symmetric_key_with_context (&ctx, bio, id, 1, &key, &key_size);
+      int         error_message = cases[i].expected_error_message == -2 ? -2
+                                  : ctx.error_message == NULL           ? -1
+                                                                        : (int)strlen (ctx.error_message);
+      const char *last          = kmip_get_last_result ()->result_message;
+      int         last_result   = (int)kmip_strnlen_s (last, LAST_RESULT_MAX_MESSAGE_SIZE);
+      int         text_ok       = is_result_message_text (last, last_result)
+                                  && (error_message < 0 || is_result_message_text (ctx.error_message, error_message));
+      if (buffer_left_set (&ctx))
+        result = BUFFER_LEFT_SET;
+      kmip_set_buffer (&ctx, NULL, 0);
+      kmip_destroy (&ctx);
+      BIO_free (bio);
+      free (key);
+      if (result != KMIP_STATUS_OPERATION_FAILED || error_message != cases[i].expected_error_message
+          || last_result != cases[i].expected_last_result || !text_ok)
+        {
+          printf ("Result Message of %d bytes, error_message_size %d: got %d, error message %d, last result %d%s\n",
+                  cases[i].message_size, cases[i].error_message_size, result, error_message, last_result,
+                  text_ok ? "" : ", wrong text");
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
+int
+test_bio_get_symmetric_key_with_context_failures (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  /* An id longer than the 1024-byte first encoding buffer makes the encoder
+     allocate a second one. */
+  static char long_id[1100];
+  memset (long_id, 'i', sizeof (long_id) - 1);
+
+  static const struct
+  {
+    const char *name;
+    int         fail_calloc_call;
+    int         fail_realloc;
+    int         unknown_credential;
+    int         long_id;
+    int         expected;
+  } cases[] = {
+    { "response buffer not grown", 0, 1, 0, 0, KMIP_MEMORY_ALLOC_FAILED },
+    { "second encoding buffer not allocated", 2, 0, 0, 1, KMIP_MEMORY_ALLOC_FAILED },
+    { "request not encoded", 0, 0, 1, 0, KMIP_NOT_IMPLEMENTED },
+  };
+  for (size_t i = 0; i < sizeof (cases) / sizeof (cases[0]); i++)
+    {
+      struct failing_allocator allocator = { 0, cases[i].fail_calloc_call, 0, cases[i].fail_realloc };
+      KMIP                     ctx       = { 0 };
+      kmip_init (&ctx, NULL, 0, KMIP_1_0);
+      ctx.state             = &allocator;
+      ctx.calloc_func       = failing_calloc;
+      ctx.realloc_func      = failing_realloc;
+      Credential credential = { 0 }; /* credential_type 0 has no encoding */
+      if (cases[i].unknown_credential)
+        kmip_add_credential (&ctx, &credential);
+
+      BIO  *bio      = new_test_bio (BIO_KIND_MEMORY, get_symmetric_key_response, sizeof (get_symmetric_key_response));
+      char  id[]     = "1";
+      char *key      = NULL;
+      int   key_size = 0;
+      int   result   = get_with_context (&ctx, bio, cases[i].long_id ? long_id : id, &key, &key_size);
+      BIO_free (bio);
+      if (result != cases[i].expected || key != NULL)
+        {
+          printf ("%s: got %d, expected %d\n", cases[i].name, result, cases[i].expected);
+          free (key);
+          TEST_FAILED (tracker, __func__, __LINE__);
+        }
+    }
+  TEST_PASSED (tracker, __func__);
+}
+
+/* Every kmip_bio_* function that reads a response, except
+   kmip_bio_query_with_context(). */
+enum reader
+{
+  READ_CREATE,
+  READ_REGISTER,
+  READ_DESTROY,
+  READ_ACTIVATE,
+  READ_GET,
+  READ_GET_NAME,
+  READ_REVOKE,
+  READ_REGISTER_SECRET,
+  READ_GET_SECRET,
+  READ_CREATE_WITH_CONTEXT,
+  READ_GET_WITH_CONTEXT,
+  READ_DESTROY_WITH_CONTEXT,
+  READ_LOCATE_WITH_CONTEXT,
+  READ_SEND_REQUEST_ENCODING,
+  READER_COUNT
+};
+
+static const char *const reader_names[READER_COUNT] = { "create",
+                                                        "register",
+                                                        "destroy",
+                                                        "activate",
+                                                        "get",
+                                                        "get name",
+                                                        "revoke",
+                                                        "register secret",
+                                                        "get secret",
+                                                        "create with a context",
+                                                        "get with a context",
+                                                        "destroy with a context",
+                                                        "locate with a context",
+                                                        "send request encoding" };
+
+static int
+call_reader (enum reader reader, BIO *bio, int max_message_size)
+{
+  char  id[]                 = "1";
+  char  material[]           = "0123456789abcdef";
+  char *out                  = NULL;
+  int   out_size             = 0;
+  TemplateAttribute template = { 0 };
+  int  result                = KMIP_OK;
+  KMIP ctx                   = { 0 };
+  int  context               = reader >= READ_CREATE_WITH_CONTEXT;
+  if (context)
+    {
+      kmip_init (&ctx, NULL, 0, KMIP_1_0);
+      ctx.realloc_func = capped_realloc;
+      if (max_message_size > 0)
+        ctx.max_message_size = max_message_size;
+    }
+  switch (reader)
+    {
+    case READ_CREATE:
+      result = kmip_bio_create_symmetric_key (bio, &template, &out, &out_size);
+      break;
+    case READ_REGISTER:
+      result = kmip_bio_register_symmetric_key (bio, &template, material, 16, &out, &out_size);
+      break;
+    case READ_DESTROY:
+      result = kmip_bio_destroy_symmetric_key (bio, id, 1);
+      break;
+    case READ_ACTIVATE:
+      result = kmip_bio_activate_symmetric_key (bio, id, 1);
+      break;
+    case READ_GET:
+      result = kmip_bio_get_symmetric_key (bio, id, 1, &out, &out_size);
+      break;
+    case READ_GET_NAME:
+      result = kmip_bio_get_name_attribute (bio, id, 1, &out, &out_size);
+      break;
+    case READ_REVOKE:
+      result = kmip_bio_revoke (bio, id, 1, NULL, 0, UNSPECIFIED, 0);
+      break;
+    case READ_REGISTER_SECRET:
+      result = kmip_bio_register_secret (bio, &template, material, 16, &out, &out_size, PASSWORD);
+      break;
+    case READ_GET_SECRET:
+      result = kmip_bio_get_secret (bio, id, 1, &out, &out_size);
+      break;
+    case READ_CREATE_WITH_CONTEXT:
+      result = kmip_bio_create_symmetric_key_with_context (&ctx, bio, &template, &out, &out_size);
+      break;
+    case READ_GET_WITH_CONTEXT:
+      result = kmip_bio_get_symmetric_key_with_context (&ctx, bio, id, 1, &out, &out_size);
+      break;
+    case READ_DESTROY_WITH_CONTEXT:
+      result = kmip_bio_destroy_symmetric_key_with_context (&ctx, bio, id, 1);
+      break;
+    case READ_LOCATE_WITH_CONTEXT:
+      {
+        enum object_type type      = KMIP_OBJTYPE_SYMMETRIC_KEY;
+        Attribute        attribute = { 0 };
+        kmip_init_attribute (&attribute);
+        attribute.type  = KMIP_ATTR_OBJECT_TYPE;
+        attribute.value = &type;
+        static LocateResponse located;
+        result = kmip_bio_locate_with_context (&ctx, bio, &attribute, 1, &located, 1, 0);
+        /* Locate leaves ctx->buffer set when it returns the result status;
+           kmip_bio_locate() clears it. */
+        kmip_set_buffer (&ctx, NULL, 0);
+        break;
+      }
+    case READ_SEND_REQUEST_ENCODING:
+      result = kmip_bio_send_request_encoding (&ctx, bio, id, 1, &out, &out_size);
+      if (result == KMIP_OK)
+        {
+          kmip_free_buffer (&ctx, out, out_size);
+          out = NULL;
+        }
+      break;
+    default:
+      break;
+    }
+  if (context)
+    {
+      if (buffer_left_set (&ctx))
+        result = BUFFER_LEFT_SET;
+      kmip_set_buffer (&ctx, NULL, 0);
+      kmip_destroy (&ctx);
+    }
+  free (out);
+  return (result);
+}
+
+int
+test_bio_readers (TestTracker *tracker)
+{
+  TRACK_TEST (tracker);
+
+  for (int r = 0; r < READER_COUNT; r++)
+    {
+      int context = r >= READ_CREATE_WITH_CONTEXT;
+      /* send_request_encoding returns the response without decoding it. */
+      int failed  = r == READ_SEND_REQUEST_ENCODING ? KMIP_OK : KMIP_STATUS_OPERATION_FAILED;
+      struct
+      {
+        const char   *name;
+        enum bio_kind kind;
+        const uint8  *response;
+        int           response_size;
+        int           max_message_size;
+        int           expected;
+      } cases[] = {
+        { "failed response in 5-byte reads", BIO_KIND_CHUNKED, get_failed_response, sizeof (get_failed_response), 0,
+          failed },
+        { "negative length", BIO_KIND_MEMORY, negative_length_response, sizeof (negative_length_response), 0,
+          KMIP_MALFORMED_RESPONSE },
+        { "no response", BIO_KIND_NULL, NULL, 0, 0, KMIP_IO_FAILURE },
+        { "length above INT_MAX - 8", BIO_KIND_MEMORY, int_max_length_response, sizeof (int_max_length_response),
+          INT_MAX, KMIP_EXCEED_MAX_MESSAGE_SIZE },
+      };
+      /* Only the *_with_context readers take a max_message_size. */
+      size_t count = sizeof (cases) / sizeof (cases[0]) - (context ? 0 : 1);
+      for (size_t i = 0; i < count; i++)
+        {
+          BIO *bio    = new_test_bio (cases[i].kind, cases[i].response, cases[i].response_size);
+          int  result = bio == NULL ? KMIP_OK - 1 : call_reader ((enum reader)r, bio, cases[i].max_message_size);
+          BIO_free (bio);
+          if (result != cases[i].expected)
+            {
+              printf ("%s, %s: got %d, expected %d\n", reader_names[r], cases[i].name, result, cases[i].expected);
+              TEST_FAILED (tracker, __func__, __LINE__);
+            }
         }
     }
   TEST_PASSED (tracker, __func__);
@@ -10844,6 +11519,11 @@ run_tests (void)
   printf ("---------\n");
   test_bio_revoke_error_paths (&tracker);
   test_bio_get_secret_error_paths (&tracker);
+  test_bio_get_symmetric_key_with_context_error_paths (&tracker);
+  test_bio_response_checks (&tracker);
+  test_bio_result_message_length (&tracker);
+  test_bio_get_symmetric_key_with_context_failures (&tracker);
+  test_bio_readers (&tracker);
 
   printf ("\nSummary\n");
   printf ("================\n");
