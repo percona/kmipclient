@@ -236,3 +236,27 @@ TEST(ServerHostTest, IpAddressHostsAreVerified) {
     GTEST_SKIP() << "the host has no IPv6 loopback";
   }
 }
+
+// The zone ID reaches the socket: one that names no interface fails to
+// connect, while the address without it would connect.
+TEST(ServerHostTest, ZoneIdReachesTheSocket) {
+  if (!ipv6_loopback_available()) {
+    GTEST_SKIP() << "the host has no IPv6 loopback";
+  }
+  TempDir dir;
+  TestCert cert(dir, "server", "IP:::1");
+  TlsTestServer server(cert, {}, std::chrono::seconds(5), Loopback::IPv6);
+  for (const char *host : {"[::1%kmip+none]", "::1%kmip+none"}) {
+    NetClientOpenSSL client(
+        host, server.port(), cert.cert(), cert.key(), cert.cert(), 2000
+    );
+    expect_refused(host, "BIO_do_connect failed", [&] { client.connect(); });
+  }
+  // Control: the same address and server without the zone ID.
+  NetClientOpenSSL client(
+      "[::1]", server.port(), cert.cert(), cert.key(), cert.cert(), 2000
+  );
+  EXPECT_TRUE(client.connect());
+  EXPECT_TRUE(server.wait_for_handshakes(1));
+  client.close();
+}
