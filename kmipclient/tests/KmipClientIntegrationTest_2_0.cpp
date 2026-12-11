@@ -691,16 +691,20 @@ TEST_F(KmipClientIntegrationTest20, RegisterGetAndLocateKeepNameType) {
         name_type::KMIP_NAME_URI}) {
     const std::string type_name =
         type == name_type::KMIP_NAME_URI ? "uri" : "text";
+    // A URI name has a scheme, for servers that check it.
+    const std::string scheme =
+        type == name_type::KMIP_NAME_URI ? "urn:percona:" : "";
     SCOPED_TRACE(type_name);
     try {
-      const std::string key_name =
-          TESTING_NAME_PREFIX + "NameType_key_" + type_name + "_" + suffix;
+      const std::string key_name = scheme + TESTING_NAME_PREFIX +
+                                   "NameType_key_" + type_name + "_" + suffix;
       const std::string key_id = client.op_register_key(
           key_name, TEST_GROUP, kmipclient_test::aes_key(key_value), type
       );
       trackForCleanup(key_id);
-      const std::string secret_name =
-          TESTING_NAME_PREFIX + "NameType_secret_" + type_name + "_" + suffix;
+      const std::string secret_name = scheme + TESTING_NAME_PREFIX +
+                                      "NameType_secret_" + type_name + "_" +
+                                      suffix;
       const std::string secret_id = client.op_register_secret(
           secret_name,
           TEST_GROUP,
@@ -712,9 +716,11 @@ TEST_F(KmipClientIntegrationTest20, RegisterGetAndLocateKeepNameType) {
       const auto attrs =
           client.op_get_attributes(key_id, {KMIP_ATTR_NAME_NAME});
       if (type == name_type::KMIP_NAME_URI &&
-          attrs.name_type() == name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING) {
-        // PyKMIP stores every Name as Uninterpreted Text String.
-        GTEST_SKIP() << "the server does not keep the Name Type";
+          attrs.name_type() == name_type::KMIP_NAME_UNINTERPRETED_TEXT_STRING &&
+          client.op_query().vendor_name.find("PyKMIP") != std::string::npos) {
+        // PyKMIP stores every Name as Uninterpreted Text String; any other
+        // server that drops the type fails below.
+        GTEST_SKIP() << "PyKMIP does not keep the Name Type";
       }
       EXPECT_EQ(attrs.get(KMIP_ATTR_NAME_NAME), key_name);
       EXPECT_EQ(attrs.name_type(), type);

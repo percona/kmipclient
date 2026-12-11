@@ -25,6 +25,7 @@ gtest_suites=(
   KeyWriterTest
   KmipFacadeTlsTest
   LocatePagingTest
+  NameTypeRequestTest
   NetClientDeadlineTest
   NetClientOpenSSLTest
   NetClientTest
