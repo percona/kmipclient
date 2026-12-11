@@ -13,9 +13,16 @@ Unreleased
   certificate from the CA is accepted (kmipclient checks the name by
   default). SNI is sent for DNS names, without a final dot. A failed
   handshake reports the certificate verification error.
-* kmippp::context accepts an IPv6 server_address in brackets ("[::1]"),
-  and refuses one that is neither a host name nor an IP address, such as
-  "127.1" or "host:5696" (the port is a parameter of its own).
+* kmippp::context accepts an IPv6 server_address in brackets ("[::1]")
+  or without them ("::1"), and refuses one that is neither a host name
+  nor an IP address, such as "127.1" or "host:5696" (the port is a
+  parameter of its own). Before, OpenSSL refused a bare IPv6 address and
+  kmippp::context connected to the local host.
+* kmippp::context checks the results of BIO_set_conn_hostname() and
+  BIO_set_conn_port(), and fails instead of connecting to the local host
+  when OpenSSL refuses either. This is defence in depth: OpenSSL takes
+  every host that passes the server_address check, and refuses a port
+  only when out of memory.
 * kmip_bio_revoke() and kmip_bio_get_secret() clear the context's buffer
   before kmip_destroy() on their error paths, so that kmip_destroy() no
   longer writes to the freed encoding buffer, e.g. when the response

@@ -16,6 +16,7 @@ endif()
 add_library(
   kmippp
   STATIC
+  connect_address.hpp
   core_error.hpp
   core_error.cpp
   kmippp.cpp
