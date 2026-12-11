@@ -832,17 +832,58 @@ namespace {
     return reported ? 0 : 1;
   }
 
-  // Whether the OpenSSL configuration (MinProtocol) allows TLS 1.2.
-  bool tls12_allowed() {
-    const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(
-        SSL_CTX_new(TLS_method()), SSL_CTX_free
-    );
-    return ctx && SSL_CTX_get_min_proto_version(ctx.get()) <= TLS1_2_VERSION;
+  // Whether a TLS 1.2 handshake with the test certificate succeeds, in
+  // memory: the OpenSSL configuration can rule it out (MinProtocol,
+  // Protocol, CipherString).
+  bool tls12_negotiated() {
+    TempDir dir;
+    TestCert cert(dir, "server", "IP:127.0.0.1");
+    using Ctx = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using Ssl = std::unique_ptr<SSL, decltype(&SSL_free)>;
+    const Ctx server_ctx(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    const Ctx client_ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    if (!server_ctx || !client_ctx ||
+        SSL_CTX_set_max_proto_version(server_ctx.get(), TLS1_2_VERSION) != 1 ||
+        SSL_CTX_use_certificate_file(
+            server_ctx.get(), cert.cert().c_str(), SSL_FILETYPE_PEM
+        ) != 1 ||
+        SSL_CTX_use_PrivateKey_file(
+            server_ctx.get(), cert.key().c_str(), SSL_FILETYPE_PEM
+        ) != 1) {
+      return false;
+    }
+    const Ssl server(SSL_new(server_ctx.get()), SSL_free);
+    const Ssl client(SSL_new(client_ctx.get()), SSL_free);
+    BIO *server_bio = nullptr;
+    BIO *client_bio = nullptr;
+    if (!server || !client ||
+        BIO_new_bio_pair(&server_bio, 0, &client_bio, 0) != 1) {
+      return false;
+    }
+    SSL_set_bio(server.get(), server_bio, server_bio);
+    SSL_set_bio(client.get(), client_bio, client_bio);
+    SSL_set_accept_state(server.get());
+    SSL_set_connect_state(client.get());
+    const auto waiting = [](SSL *ssl, int ret) {
+      return ret == 1 || SSL_get_error(ssl, ret) == SSL_ERROR_WANT_READ;
+    };
+    for (int i = 0; i < 10; ++i) {
+      const int c = SSL_do_handshake(client.get());
+      const int s = SSL_do_handshake(server.get());
+      if (c == 1 && s == 1) {
+        return SSL_version(client.get()) == TLS1_2_VERSION;
+      }
+      if (!waiting(client.get(), c) || !waiting(server.get(), s)) {
+        return false;
+      }
+    }
+    return false;
   }
 
-  // Whether TlsTestServer and NetClientOpenSSL negotiate TLS 1.3, which an
-  // OpenSSL configuration (MaxProtocol) can prevent.
-  bool tls13_negotiated() {
+  // The version TlsTestServer and NetClientOpenSSL negotiate, which an
+  // OpenSSL configuration (MaxProtocol) can cap; 0 if the server did not
+  // finish its handshake.
+  int negotiated_version() {
     TempDir dir;
     TestCert cert(dir, "server", "IP:127.0.0.1");
     std::atomic<int> version{0};
@@ -854,9 +895,14 @@ namespace {
           "127.0.0.1", server.port(), cert.cert(), cert.key(), cert.cert(), 2000
       );
       client.connect();
+      // With TLS 1.3 the client is done before the server's SSL_accept()
+      // returns; closing now could make it fail.
+      if (!server.wait_for_completed(1)) {
+        return 0;
+      }
       client.close();
-    }  // the server has handled the connection
-    return version == TLS1_3_VERSION;
+    }
+    return version;
   }
 
 }  // namespace
@@ -906,7 +952,7 @@ TEST(NetClientOpenSSLTest, PeerCloseDoesNotRaiseSigpipe) {
 // The same for connect(): the client's Finished gets the connection reset,
 // then reading gets EOF and OpenSSL sends an alert.
 TEST(NetClientOpenSSLTest, HandshakeAfterPeerCloseDoesNotRaiseSigpipe) {
-  if (!tls12_allowed()) {
+  if (!tls12_negotiated()) {
     GTEST_SKIP() << "the OpenSSL configuration does not allow TLS 1.2, "
                     "which the test server needs";
   }
@@ -938,7 +984,9 @@ TEST(NetClientOpenSSLTest, HandshakeAfterPeerCloseDoesNotRaiseSigpipe) {
 
 // The same for recv(): OpenSSL answers a TLS 1.3 KeyUpdate from it.
 TEST(NetClientOpenSSLTest, KeyUpdateAfterPeerResetDoesNotRaiseSigpipe) {
-  if (!tls13_negotiated()) {
+  const int version = negotiated_version();
+  ASSERT_NE(version, 0) << "the server did not finish the probe handshake";
+  if (version != TLS1_3_VERSION) {
     GTEST_SKIP() << "TLS 1.3 was not negotiated (the OpenSSL configuration "
                     "may cap the version); a KeyUpdate needs it";
   }
@@ -987,6 +1035,7 @@ TEST(NetClientOpenSSLTest, SigpipeBlockedByCallerIsLeftPending) {
 TEST(NetClientOpenSSLTest, PendingCancellationIsNotActedOnInClose) {
   EXPECT_EXIT(
       {
+        set_sigpipe_blocked(false);  // in case the test process inherited it
         pthread_t thread;
         pthread_create(
             &thread,
