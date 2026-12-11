@@ -238,8 +238,12 @@ TEST(ServerHostTest, IpAddressHostsAreVerified) {
 }
 
 // The zone ID reaches the socket: one that names no interface fails to
-// connect, while the address without it would connect.
+// connect, while the address without it would connect. Linux only: glibc's
+// getaddrinfo() refuses such a zone ID, macOS connects to ::1 anyway.
 TEST(ServerHostTest, ZoneIdReachesTheSocket) {
+#if !defined(__linux__)
+  GTEST_SKIP() << "only glibc's getaddrinfo() refuses an unknown zone ID";
+#endif
   if (!ipv6_loopback_available()) {
     GTEST_SKIP() << "the host has no IPv6 loopback";
   }
