@@ -1,5 +1,10 @@
 Unreleased
 
+    NetClientOpenSSL accepts any IPv6 zone ID that is not empty and has no
+    '/', ']', ':', ASCII space or ASCII control character, such as
+    "[fe80::1%kmip+lan]". Zone IDs were checked as host names, so interface
+    names with other characters were refused (ENG-1287).
+
     NetClientOpenSSL sets SSL_OP_CLEANSE_PLAINTEXT (OpenSSL 3.0 and later):
     OpenSSL zeroes each decrypted TLS record in its read buffer once it has
     been read, and the buffer again when the connection is freed, so

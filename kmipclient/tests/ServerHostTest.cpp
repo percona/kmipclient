@@ -100,6 +100,15 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
       {"kms.example%1", invalid("kms.example%1")},
       {"[::1%]", invalid("[::1%]")},
       {"[::1%a b]", invalid("[::1%a b]")},
+      {"[::1%a\tb]", invalid("[::1%a\tb]")},
+      {"[::1%a/b]", invalid("[::1%a/b]")},
+      {"[::1%a]b]", invalid("[::1%a]b]")},
+      {"::1%a]", invalid("::1%a]")},
+      {"[::1%a\rb]", invalid("[::1%a\rb]")},
+      {"[::1%a\x1b[2J]", invalid("[::1%a\x1b[2J]")},
+      {"[::1%a\177b]", invalid("[::1%a\177b]")},  // DEL
+      {"fe80::1%eth0:5696", invalid("fe80::1%eth0:5696")},
+      {"[fe80::1%eth0:5696]", invalid("[fe80::1%eth0:5696]")},
       // OpenSSL 1.1.1 and 3.0 parse these as IPv6 addresses.
       {"::ffff:127.0.0.1 ", invalid("::ffff:127.0.0.1 ")},
       {"::ffff:+127.+0.+0.+1", invalid("::ffff:+127.+0.+0.+1")},
@@ -151,7 +160,11 @@ TEST(ServerHostTest, InvalidHostsAreRefused) {
         "localhost",
         "kms_1.example",
         "10.0.0.1.example",
-        "0xserver"}) {
+        "0xserver",
+        "[fe80::1%kmip+lan]",
+        "[::1%eth#1]",
+        "fe80::1%kmip+lan",
+        "[fe80::1%wlan\xc3\xa9]"}) {  // UTF-8 "wlané"
     expect_refused(host, "Loading client certificate failed", [&] {
       NetClientOpenSSL client(
           host, "1", "no-cert.pem", "no-key.pem", "no-ca.pem", 2000
@@ -222,4 +235,32 @@ TEST(ServerHostTest, IpAddressHostsAreVerified) {
   if (!ipv6) {
     GTEST_SKIP() << "the host has no IPv6 loopback";
   }
+}
+
+// The zone ID reaches the socket: one that names no interface fails to
+// connect, while the address without it would connect. Linux only: glibc's
+// getaddrinfo() refuses such a zone ID, macOS connects to ::1 anyway.
+TEST(ServerHostTest, ZoneIdReachesTheSocket) {
+#if !defined(__linux__)
+  GTEST_SKIP() << "only glibc's getaddrinfo() refuses an unknown zone ID";
+#endif
+  if (!ipv6_loopback_available()) {
+    GTEST_SKIP() << "the host has no IPv6 loopback";
+  }
+  TempDir dir;
+  TestCert cert(dir, "server", "IP:::1");
+  TlsTestServer server(cert, {}, std::chrono::seconds(5), Loopback::IPv6);
+  for (const char *host : {"[::1%kmip+none]", "::1%kmip+none"}) {
+    NetClientOpenSSL client(
+        host, server.port(), cert.cert(), cert.key(), cert.cert(), 2000
+    );
+    expect_refused(host, "BIO_do_connect failed", [&] { client.connect(); });
+  }
+  // Control: the same address and server without the zone ID.
+  NetClientOpenSSL client(
+      "[::1]", server.port(), cert.cert(), cert.key(), cert.cert(), 2000
+  );
+  EXPECT_TRUE(client.connect());
+  EXPECT_TRUE(server.wait_for_handshakes(1));
+  client.close();
 }

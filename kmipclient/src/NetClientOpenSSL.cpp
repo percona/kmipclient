@@ -372,6 +372,19 @@ namespace kmipclient {
     });
   }
 
+  // An IPv6 zone ID: an interface index or name, whose form depends on the
+  // system (RFC 4007, section 11). Refuses only what cannot be part of one:
+  // a '/', a ']' that would end the brackets, a ':' that would start a port
+  // (Linux interface names have neither '/' nor ':'), an ASCII space or an
+  // ASCII control character. Bytes above 0x7f are accepted, as in UTF-8
+  // interface names.
+  static bool is_zone_id(const std::string &zone) {
+    return !zone.empty() &&
+           std::none_of(zone.begin(), zone.end(), [](unsigned char c) {
+             return c == '/' || c == ']' || c == ':' || c <= ' ' || c == 0x7f;
+           });
+  }
+
   // True when a dotted IPv4 address (from position start of name) has an
   // octet with a leading zero, such as "010". inet_pton() of glibc refuses
   // it, but those of macOS and Windows read it as decimal, and getaddrinfo()
@@ -444,7 +457,7 @@ namespace kmipclient {
   // host at all (for "a:b:c" or "["). A NUL byte would cut the name short.
   // The port is a parameter of its own, so a host with a port is refused
   // too, and so is a name with characters no host name has, such as a space
-  // or a '/'.
+  // or a '/'. A zone ID may have other characters (is_zone_id()).
   static ServerHost parse_server_host(const std::string &host) {
     if (host.empty()) {
       throw KmipIOException(
@@ -468,7 +481,7 @@ namespace kmipclient {
     const bool has_zone = percent != std::string::npos;
     const std::string name = inner.substr(0, percent);
     const bool ipv6 = is_ipv6_address(name) &&
-                      (!has_zone || is_host_name(inner.substr(percent + 1)));
+                      (!has_zone || is_zone_id(inner.substr(percent + 1)));
     // An IPv4 address only as four decimal octets.
     const bool ipv4 = is_dotted_quad(name);
     const bool looks_like_ipv4 =

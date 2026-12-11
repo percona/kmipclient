@@ -39,7 +39,9 @@ namespace kmipclient {
      *        IPv6 address may be in brackets ("::1" or "[::1]") and may have
      *        a zone ID ("[fe80::1%eth0]"). connect() throws KmipIOException
      *        for an empty host, one with a port, or one with a character no
-     *        host name has (such as '*', ' ', '/' or a NUL byte).
+     *        host name has (such as '*', ' ', '/' or a NUL byte). A zone ID
+     *        may have any character but '/', ']', ':', an ASCII space or an
+     *        ASCII control character.
      * @param port KMIP server port.
      * @param clientCertificateFn Path to client certificate in PEM.
      * @param clientKeyFn Path to client private key in PEM.
