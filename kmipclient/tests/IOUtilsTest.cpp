@@ -37,6 +37,7 @@
   #include <arpa/inet.h>
   #include <csignal>
   #include <netinet/in.h>
+  #include <openssl/err.h>
   #include <openssl/ssl.h>
   #include <poll.h>
   #include <pthread.h>
@@ -801,7 +802,7 @@ namespace {
 
   // Runs io every 10 ms, up to 2 s, until it has failed three times: the
   // call after the first failed one is the one that writes to the closed
-  // connection. Returns whether it failed.
+  // connection. Returns whether it failed three times.
   bool until_failed(const std::function<bool()> &io) {
     int failed = 0;
     for (int i = 0; i < 200 && failed < 3; ++i) {
@@ -810,7 +811,7 @@ namespace {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    return failed > 0;
+    return failed == 3;
   }
 
   // Runs run() while another thread leaves SIGPIPE unblocked, so that a
@@ -834,8 +835,9 @@ namespace {
 
   // Whether a TLS 1.2 handshake with the test certificate succeeds, in
   // memory: the OpenSSL configuration can rule it out (MinProtocol,
-  // Protocol, CipherString).
-  bool tls12_negotiated() {
+  // Protocol, CipherString). The client trusts the certificate, as
+  // NetClientOpenSSL does. Throws if the setup fails.
+  bool tls12_handshake() {
     TempDir dir;
     TestCert cert(dir, "server", "IP:127.0.0.1");
     using Ctx = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
@@ -849,8 +851,11 @@ namespace {
         ) != 1 ||
         SSL_CTX_use_PrivateKey_file(
             server_ctx.get(), cert.key().c_str(), SSL_FILETYPE_PEM
+        ) != 1 ||
+        SSL_CTX_load_verify_locations(
+            client_ctx.get(), cert.cert().c_str(), nullptr
         ) != 1) {
-      return false;
+      throw std::runtime_error("TLS 1.2 probe: context setup failed");
     }
     const Ssl server(SSL_new(server_ctx.get()), SSL_free);
     const Ssl client(SSL_new(client_ctx.get()), SSL_free);
@@ -858,26 +863,37 @@ namespace {
     BIO *client_bio = nullptr;
     if (!server || !client ||
         BIO_new_bio_pair(&server_bio, 0, &client_bio, 0) != 1) {
-      return false;
+      throw std::runtime_error("TLS 1.2 probe: SSL setup failed");
     }
     SSL_set_bio(server.get(), server_bio, server_bio);
     SSL_set_bio(client.get(), client_bio, client_bio);
     SSL_set_accept_state(server.get());
     SSL_set_connect_state(client.get());
-    const auto waiting = [](SSL *ssl, int ret) {
-      return ret == 1 || SSL_get_error(ssl, ret) == SSL_ERROR_WANT_READ;
+    const auto step = [](SSL *ssl) {
+      const int ret = SSL_do_handshake(ssl);
+      if (ret == 1) {
+        return 1;
+      }
+      const int err = SSL_get_error(ssl, ret);
+      return err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ? 0 : -1;
     };
     for (int i = 0; i < 10; ++i) {
-      const int c = SSL_do_handshake(client.get());
-      const int s = SSL_do_handshake(server.get());
+      const int c = step(client.get());
+      const int s = step(server.get());
       if (c == 1 && s == 1) {
         return SSL_version(client.get()) == TLS1_2_VERSION;
       }
-      if (!waiting(client.get(), c) || !waiting(server.get(), s)) {
+      if (c < 0 || s < 0) {
         return false;
       }
     }
     return false;
+  }
+
+  bool tls12_negotiated() {
+    const bool negotiated = tls12_handshake();
+    ERR_clear_error();
+    return negotiated;
   }
 
   // The version TlsTestServer and NetClientOpenSSL negotiate, which an
@@ -1037,7 +1053,7 @@ TEST(NetClientOpenSSLTest, PendingCancellationIsNotActedOnInClose) {
       {
         set_sigpipe_blocked(false);  // in case the test process inherited it
         pthread_t thread;
-        pthread_create(
+        const int created = pthread_create(
             &thread,
             nullptr,
             [](void *) -> void * {
@@ -1049,6 +1065,9 @@ TEST(NetClientOpenSSLTest, PendingCancellationIsNotActedOnInClose) {
             },
             nullptr
         );
+        if (created != 0) {
+          std::exit(3);
+        }
         void *result = nullptr;
         pthread_join(thread, &result);
         std::exit(result == PTHREAD_CANCELED ? 0 : 1);
