@@ -690,10 +690,16 @@ namespace kmipclient {
 #ifdef SO_NOSIGPIPE
     int fd = -1;
     const int on = 1;
-    if (BIO_get_fd(socket_bio, &fd) < 0 || fd < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) != 0) {
+    if (BIO_get_fd(socket_bio, &fd) < 0 || fd < 0) {
       throw KmipIOException(
-          kmipcore::KMIP_IO_FAILURE, "Setting SO_NOSIGPIPE failed"
+          kmipcore::KMIP_IO_FAILURE, "Setting SO_NOSIGPIPE failed: no socket"
+      );
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) != 0) {
+      throw KmipIOException(
+          kmipcore::KMIP_IO_FAILURE,
+          "Setting SO_NOSIGPIPE failed: " +
+              socket_error_string(last_socket_error())
       );
     }
 #endif

@@ -27,7 +27,8 @@ namespace kmipclient {
    * A write to a connection the peer has closed fails instead of raising
    * SIGPIPE: the socket gets SO_NOSIGPIPE where it exists (macOS); elsewhere
    * on POSIX, connect(), send(), recv() and close() block SIGPIPE in the
-   * calling thread while they run, unless it is blocked there already.
+   * calling thread while they run, unless it is blocked there already, and
+   * discard a SIGPIPE raised meanwhile, also one sent to the process.
    */
   class NetClientOpenSSL : public NetClient {
   public:
