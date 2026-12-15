@@ -554,6 +554,12 @@ namespace kmipclient::test {
         }
         return false;
       }
+#ifdef SO_NOSIGPIPE
+      // For tests that restore SIGPIPE's default action while a server
+      // exists: macOS sends the signal to the process, not to this thread.
+      const int on = 1;
+      (void) setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
       return true;
     }
 
