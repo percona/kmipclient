@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace kmipclient {
 
@@ -36,6 +37,35 @@ namespace kmipclient {
     struct TlsVerificationOptions {
       bool peer_verification = true;
       bool hostname_verification = true;
+    };
+
+    /**
+     * @brief TLS protocol settings applied on the next connect().
+     *
+     * Empty strings keep the system OpenSSL configuration. A non-empty list
+     * replaces the system list, so it can also enable an entry the system
+     * configuration leaves out.
+     */
+    struct TlsProtocolOptions {
+      /**
+       * Minimum protocol version: "", "1.2" or "1.3". It only raises the
+       * minimum: a higher system minimum stays.
+       */
+      std::string min_version;
+      /** Key exchange groups, as accepted by SSL_CTX_set1_groups_list(). */
+      std::string groups;
+      /**
+       * TLS 1.3 cipher suites, as accepted by SSL_CTX_set_ciphersuites().
+       * TLS 1.2 cipher suites stay the system ones; use min_version "1.3" to
+       * restrict all of them. OpenSSL 3 drops unknown names from a list that
+       * has at least one known name.
+       */
+      std::string cipher_suites;
+      /**
+       * Signature algorithms, as accepted by SSL_CTX_set1_sigalgs_list().
+       * They also limit how the client signs with its own certificate.
+       */
+      std::string signature_algorithms;
     };
 
     /**
@@ -101,6 +131,22 @@ namespace kmipclient {
     [[nodiscard]] virtual TlsVerificationOptions
         tls_verification() const noexcept {
       return m_tls_verification;
+    }
+
+    /**
+     * @brief Updates TLS protocol settings for future connect() calls.
+     *
+     * Changing these options does not affect an already-established TLS
+     * session; disconnect and reconnect for the new settings to take effect.
+     */
+    virtual void set_tls_protocol(TlsProtocolOptions options) {
+      m_tls_protocol = std::move(options);
+    }
+
+    /** @brief Returns the TLS protocol settings currently configured on this
+     * transport. */
+    [[nodiscard]] virtual TlsProtocolOptions tls_protocol() const {
+      return m_tls_protocol;
     }
 
     /**
@@ -174,6 +220,7 @@ namespace kmipclient {
     int m_timeout_ms;
     std::optional<Clock::time_point> m_io_deadline;
     TlsVerificationOptions m_tls_verification{};
+    TlsProtocolOptions m_tls_protocol{};
     std::atomic<bool> m_isConnected{false};
   };
 

@@ -351,16 +351,20 @@ namespace kmipclient::test {
    *   (see IgnoreSigpipe), so neither the server nor a client of it ends
    *   the test by writing to a peer that went away. Declare the client
    *   after the server, so that the client is closed first.
+   * - configure, if given, is called with the server's SSL_CTX before the
+   *   server starts listening, e.g. to restrict its protocol versions.
    */
   class TlsTestServer {
   public:
     using Handler = std::function<void(SSL *)>;
+    using Configure = std::function<void(SSL_CTX *)>;
 
     explicit TlsTestServer(
         const TestCert &cert,
         Handler on_connection = {},
         std::chrono::milliseconds read_timeout = std::chrono::seconds(5),
-        Loopback loopback = Loopback::IPv4
+        Loopback loopback = Loopback::IPv4,
+        const Configure &configure = {}
     )
       : on_connection_(std::move(on_connection)), read_timeout_(read_timeout) {
       ctx_.reset(SSL_CTX_new(TLS_server_method()));
@@ -373,6 +377,9 @@ namespace kmipclient::test {
           ) != 1 ||
           SSL_CTX_check_private_key(ctx_.get()) != 1) {
         throw std::runtime_error("server SSL_CTX setup failed");
+      }
+      if (configure) {
+        configure(ctx_.get());
       }
 
       // Non-blocking, so that accept() cannot block when the connection

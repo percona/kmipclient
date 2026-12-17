@@ -91,6 +91,7 @@ namespace kmipclient {
         config_.timeout_ms
     );
     slot->net_client->set_tls_verification(config_.tls_verification);
+    slot->net_client->set_tls_protocol(config_.tls_protocol);
     slot->net_client->connect();  // throws KmipException on failure
 
     slot->kmip_client = std::make_unique<KmipClient>(

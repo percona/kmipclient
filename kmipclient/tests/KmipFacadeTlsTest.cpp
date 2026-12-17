@@ -32,10 +32,15 @@ namespace {
     TestCert dns_only{dir, "dns-only", "DNS:other.example"};
     TlsTestServer dns_only_server{dns_only};
 
-    // Connects to @p to with the default TLS options, trusting only @p ca,
-    // through the constructor or create_shared(). Returns the error, or "".
-    std::string
-        connect(const TlsTestServer &to, const TestCert &ca, bool shared) {
+    // Connects to @p to with the default TLS verification and @p protocol,
+    // trusting only @p ca, through the constructor or create_shared().
+    // Returns the error, or "".
+    std::string connect(
+        const TlsTestServer &to,
+        const TestCert &ca,
+        bool shared,
+        const kmipclient::NetClient::TlsProtocolOptions &protocol = {}
+    ) {
       try {
         if (shared) {
           (void) Kmip::create_shared(
@@ -44,7 +49,12 @@ namespace {
               server_cert.cert().c_str(),
               server_cert.key().c_str(),
               ca.cert().c_str(),
-              2000
+              2000,
+              kmipcore::KMIP_VERSION_1_4,
+              {},
+              {},
+              true,
+              protocol
           );
         } else {
           Kmip kmip(
@@ -53,7 +63,12 @@ namespace {
               server_cert.cert().c_str(),
               server_cert.key().c_str(),
               ca.cert().c_str(),
-              2000
+              2000,
+              kmipcore::KMIP_VERSION_1_4,
+              {},
+              {},
+              true,
+              protocol
           );
         }
         return "";
@@ -100,5 +115,16 @@ TEST_F(KmipFacadeTlsTest, DefaultConnectsToVerifiedServer) {
   for (const bool shared : {false, true}) {
     SCOPED_TRACE(entry_point(shared));
     EXPECT_EQ(connect(server, server_cert, shared), "");
+  }
+}
+
+TEST_F(KmipFacadeTlsTest, ProtocolOptionsReachTheClient) {
+  for (const bool shared : {false, true}) {
+    SCOPED_TRACE(entry_point(shared));
+    const std::string error =
+        connect(server, server_cert, shared, {.min_version = "1.1"});
+    EXPECT_NE(
+        error.find("Invalid TLS option min_version='1.1'"), std::string::npos
+    ) << error;
   }
 }

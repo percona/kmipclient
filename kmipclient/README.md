@@ -346,6 +346,55 @@ validation and makes TLS vulnerable to active interception.
 For a complete runnable sample, see `example_get_tls_verify`, which extends the
 basic `example_get` flow with selectable TLS verification modes.
 
+### TLS protocol options
+
+`NetClient::TlsProtocolOptions` sets protocol parameters of the handshake
+in place of the system OpenSSL configuration. Each field is a string; an
+empty field keeps the system setting:
+
+| Field | Meaning |
+|---|---|
+| `min_version` | Minimum TLS version: `"1.2"` or `"1.3"` |
+| `groups` | Key exchange groups, as for `SSL_CTX_set1_groups_list()` |
+| `cipher_suites` | TLS 1.3 cipher suites, as for `SSL_CTX_set_ciphersuites()` |
+| `signature_algorithms` | Signature algorithms, as for `SSL_CTX_set1_sigalgs_list()` |
+
+- `min_version` only raises the minimum: a higher minimum from the system
+  configuration stays.
+- A non-empty list replaces the system list rather than narrowing it, so it
+  can also enable an entry the system configuration leaves out.
+- `cipher_suites` covers TLS 1.3 only. While TLS 1.2 is allowed, its cipher
+  suites stay the system ones; set `min_version = "1.3"` to restrict all of
+  them.
+- `signature_algorithms` also limits how the client signs with its own
+  certificate, so a server that requires a client certificate signed with
+  another algorithm fails the handshake.
+
+The options are passed as the last argument of the `NetClientOpenSSL`
+constructor, or of the `Kmip` constructor and `Kmip::create_shared()`, set
+with `NetClient::set_tls_protocol()`, or given as
+`KmipClientPool::Config::tls_protocol`. They apply on every `connect()`. A
+value OpenSSL rejects makes `connect()` throw `KmipIOException`, naming the
+option and the value. OpenSSL 3 does not reject a `cipher_suites` list with
+an unknown name as long as one name is known: it drops the unknown ones.
+
+```cpp
+NetClientOpenSSL net_client(
+    host,
+    port,
+    client_cert,
+    client_key,
+    server_ca,
+    5000,
+    {},
+    {
+        .min_version = "1.3",
+        .groups = "X25519:P-256",
+    }
+);
+net_client.connect();
+```
+
 ### `Key`
 
 `kmipclient::Key` is the abstract base class for typed key objects. The key

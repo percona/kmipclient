@@ -29,6 +29,7 @@ gtest_suites=(
   NetClientDeadlineTest
   NetClientOpenSSLTest
   NetClientTest
+  NetClientTlsOptionsTest
   ServerHostTest
   TlsPlaintextTest
   TlsTestServerTest

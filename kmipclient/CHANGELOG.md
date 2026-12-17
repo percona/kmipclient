@@ -1,5 +1,16 @@
 Unreleased
 
+    NetClient::TlsProtocolOptions sets the minimum TLS version, the key
+    exchange groups, the TLS 1.3 cipher suites and the signature algorithms
+    of the handshake, in place of the system OpenSSL configuration
+    (PG-2930). The minimum version only raises the system minimum; the
+    lists replace the system lists. NetClientOpenSSL, the Kmip constructor
+    and Kmip::create_shared() take it as a new last argument,
+    NetClient::set_tls_protocol() and tls_protocol() set and return it, and
+    KmipClientPool::Config has a tls_protocol field. Its default, all fields
+    empty, keeps the system settings. A value OpenSSL rejects makes
+    connect() throw KmipIOException.
+
     Register and Locate can send the Name Type of the Name attribute, and
     Get and Get Attributes return it (PS-12045). Create still sends
     Uninterpreted Text String:
